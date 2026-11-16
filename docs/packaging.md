@@ -58,27 +58,29 @@ INFO listening path=~/Library/Caches/mcpbridge/daemon.sock version=0.4.0
 
 (Socket path is macOS — Linux uses `$XDG_RUNTIME_DIR/mcpbridge/daemon.sock`.)
 
-### Supervisor on macOS
+### LaunchAgent on macOS
 
-If this host runs other services under Supervisor, use the checked-in
-program instead of starting the Homebrew service:
+If this host runs its other services as hand-written LaunchAgents, use
+the checked-in agent instead of starting the Homebrew service:
 
 ```sh
-./supervisor/install.sh
-supervisorctl status mcpbridge-daemon
+./launchd/install.sh
+launchctl print gui/$(id -u)/com.marcelocantos.mcpbridge-daemon
 brew services info mcpbridge
 ls -l ~/Library/Caches/mcpbridge/daemon.sock
 ```
 
-The installer writes `mcpbridge-daemon.ini` to
-`/opt/homebrew/etc/supervisor.d/`, stops the Homebrew launchd job, and
-starts the installed Homebrew daemon through Supervisor. The expected
-status is `RUNNING`, with the Homebrew service stopped. Logs go to
+The installer renders `launchd/com.marcelocantos.mcpbridge-daemon.plist`
+into `~/Library/LaunchAgents/`, stops the Homebrew launchd job, removes
+any old supervisord program of the same name, and loads the agent in the
+user's GUI domain. It runs the installed Homebrew daemon. The expected
+state is `running`, with the Homebrew service stopped. Logs go to
 `~/.local/var/log/mcpbridge-daemon.log`. Re-running the installer is safe.
-Set `SUPERVISOR_CONF_DIR` to use a different Supervisor config directory.
+Set `LAUNCHD_SKIP_LOAD=1` to render the plist without loading it.
 
 For the remaining steps, replace `brew services restart mcpbridge` with
-`supervisorctl restart mcpbridge-daemon` and use the Supervisor log path.
+`launchctl kickstart -k gui/$(id -u)/com.marcelocantos.mcpbridge-daemon`
+and use the log path above.
 
 ## 3. Drop a config
 
