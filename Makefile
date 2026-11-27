@@ -18,6 +18,7 @@ wrapper:
 
 daemon: daemon/cmd/mcpbridge-daemon/help_agent.md
 	cd daemon && go build -ldflags "-X main.Version=$(VERSION)" -o mcpbridge-daemon ./cmd/mcpbridge-daemon
+	@if [ "$$(uname -s)" = Darwin ]; then scripts/sign.sh com.marcelocantos.mcpbridge-daemon daemon/mcpbridge-daemon; fi
 
 # daemon/cmd/mcpbridge-daemon/main.go embeds agents-guide.md via
 # //go:embed help_agent.md. The embed directive can only see files

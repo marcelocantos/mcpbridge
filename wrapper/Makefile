@@ -66,6 +66,7 @@ all: $(BIN)
 
 $(BIN): $(MAIN_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(MAIN_OBJS)
+	@if [ "$(UNAME_S)" = Darwin ]; then ../scripts/sign.sh com.marcelocantos.mcpbridge $@; fi
 
 # Generic .c -> .o rule, scoped to our source dirs.
 src/%.o: src/%.c
