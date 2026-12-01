@@ -77,10 +77,10 @@ broadcasts a manual reload to every currently registered wrapper.
 Both binaries resolve the daemon socket path in the same order:
 
 1. `$MCPBRIDGE_SOCKET` if set and non-empty
-2. macOS: `$HOME/Library/Caches/mcpbridge/daemon.sock`
-3. Linux: `$XDG_RUNTIME_DIR/mcpbridge/daemon.sock` if set and writable
-4. Fallback: `$TMPDIR/mcpbridge-$UID/daemon.sock`
-   (or `/tmp/mcpbridge-$UID/daemon.sock` if `$TMPDIR` unset)
+2. macOS: `$HOME/Library/Caches/mcpbridge/daemon.sock` when `HOME` resolves. No temp fallback, and no writability probe.
+3. Linux: `$XDG_RUNTIME_DIR/mcpbridge/daemon.sock` when `XDG_RUNTIME_DIR` is non-empty. Writability is not probed.
+4. Otherwise: `$TMPDIR/mcpbridge-$UID/daemon.sock`
+   (or `/tmp/mcpbridge-$UID/daemon.sock` if `$TMPDIR` unset). Not a macOS fallback.
 
 The daemon `mkdir -p`s the parent directory with mode 0700 and
 creates the socket with mode 0600. **stable**.
@@ -120,8 +120,10 @@ it. Older (pre-v0.8.0) daemons may emit `brew_upgrade` or
 `github_release`; wrappers ignore the value.
 
 Known `status` values on `reload_ack`: `ok`, `drain_timeout`,
-`spawn_failed`, `init_failed`. The daemon logs non-`ok` statuses
-and does not change watcher behaviour.
+`spawn_failed`, `init_failed`. The wrapper sends `ok` today,
+including after a replay that timed out. The other three names
+are reserved and are not produced yet. The daemon logs whatever
+`status` it receives and does not change watcher behaviour.
 
 **stable** — this is what 1.0 will commit to if shipped today.
 
@@ -215,7 +217,7 @@ contract here so consumers can rely on it without reading the source.
 The wrapper exits on: stdin EOF, SIGINT, SIGTERM, an FSM
 transition to `FAILED`, or unexpected stdio-child death while not
 already draining/swapping (the event loop treats `RUNNING` +
-`CHILD_EXIT` as terminal; the FSM's `RESPAWN` path is not driven).
+`CHILD_EXIT` as terminal).
 Daemon socket loss never triggers any of these. Verified by
 `tests/e2e_daemon_outage_test.sh`.
 
@@ -311,13 +313,16 @@ These must be addressed before the v1.0.0 release can ship.
    wrapper supports both stdio and HTTP backends (selected per
    config file under v0.4.0's unified `connect <path>` form). The
    HTTP path accepts only plain `http://` to loopback hosts
-   (`localhost` / `127.0.0.1`); `https://` and remote hosts are
-   rejected at config-load time. `::1` is named in the schema; the
-   C wrapper currently rejects IPv6 URL forms. There is no
-   standing GET SSE stream — inbound notifications arrive via
-   POST-response SSE streams. Widening any of these (TLS, remote
-   hosts, IPv6 loopback, standing GET SSE) is additive and can
-   land post-1.0 without breaking existing users.
+   (`localhost` / `127.0.0.1` / `::1`, including bracketed `::1`).
+   `https://` and remote hosts are rejected at config-load time.
+   Both validators accept bracketed `::1` (the table above).
+   `transport_http_new` still rejects those URLs, because its
+   parser does not treat `[...]` as a host. There is no standing
+   GET SSE stream — inbound notifications arrive via POST-response
+   SSE streams. Widening TLS, remote hosts, and a standing GET SSE
+   stream is additive and can land post-1.0 without breaking
+   existing users. Dialing a corpus-valid bracketed loopback URL
+   is a defect, not a deferred widening.
 
 5. **No GitHub release publishing automation beyond what's
    shipped.** The Homebrew formula is published with tapper

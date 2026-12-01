@@ -17,5 +17,7 @@
 - Release tarballs are built in GitHub Actions (`.github/workflows/release.yml`),
   which has no certificate, so released binaries are not Developer ID signed.
   Open item.
-- The LaunchAgent runs the Homebrew copy (`launchd/run-mcpbridge-daemon.sh`),
-  or `MCPBRIDGE_DAEMON_BIN` if set.
+- The LaunchAgent runs `launchd/run-mcpbridge-daemon.sh`. That script
+  uses `MCPBRIDGE_DAEMON_BIN` when set, otherwise `daemon-pin`'s fixed
+  copy of the Homebrew release when `daemon-pin` is installed,
+  otherwise the Homebrew opt binary.

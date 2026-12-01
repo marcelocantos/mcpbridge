@@ -128,21 +128,23 @@ after the re-handshake, so the agent re-fetches its tool / prompt /
 resource registry against the (possibly upgraded) upstream — no
 client restart needed.
 
-- **Outage tolerance.** While there's no in-flight tool call, the
-  wrapper is silent — it doesn't poll the upstream and it doesn't
-  time out the agent's session. Outages of arbitrary length pass
-  unnoticed, and the next tool call after the upstream comes back
-  succeeds via the autonomous-self-reload path. While a tool call
-  is waiting, the wrapper retries the upstream connect with
-  bounded backoff (100ms → 5s, capped) for up to the configured
-  per-call timeout. If the timeout elapses before the upstream
-  returns, mcpbridge synthesises a structured JSON-RPC error
-  (`code: -32001`, `message: "mcpbridge: upstream unreachable past
-  timeout"`) for that one call and keeps the agent's session
-  alive — subsequent tool calls just try again. For URL backends
-  the error envelope carries a `data.backend.{name,url}` field
-  identifying which backend timed out, so the agent can act on
-  the failure beyond retrying.
+- **Outage tolerance (URL backends).** While there's no in-flight
+  tool call, the wrapper is silent — it doesn't poll the upstream
+  and it doesn't time out the agent's session. Outages of
+  arbitrary length pass unnoticed, and the next tool call after
+  the upstream comes back succeeds via the autonomous-self-reload
+  path. While a tool call is waiting, the wrapper retries the
+  upstream connect with bounded backoff (100ms → 500ms → 1s → 2s
+  → 5s, capped) for up to the configured per-call timeout. If the
+  timeout elapses before the upstream returns, mcpbridge
+  synthesises a structured JSON-RPC error (`code: -32001`,
+  `message: "mcpbridge: upstream unreachable past timeout"`) for
+  that one call and keeps the agent's session alive — subsequent
+  tool calls just try again. The error envelope carries a
+  `data.backend.{name,url}` field identifying which backend timed
+  out, so the agent can act on the failure beyond retrying. A
+  stdio child that dies while the wrapper is `RUNNING` is not
+  this path: the wrapper exits.
 
 The per-call timeout is configurable in the schema-v2 config file:
 

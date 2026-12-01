@@ -16,11 +16,14 @@ to reach it. Two consumers read the same file:
 The wrapper takes a path on the command line, so it has no
 discovery convention. The daemon's discovery dirs (in order) are:
 
-1. `~/.config/mcpbridge/`
-2. `$HOMEBREW_PREFIX/share/mcpbridge/` — typically populated by a
-   brew formula on install
-3. `/usr/local/share/mcpbridge/` — alternate system dir for
-   non-Apple-Silicon Homebrew installs
+1. `$MCPBRIDGE_CONFIG_DIR` when set. It replaces the list below.
+2. `$HOME/.config/mcpbridge/`
+3. `/opt/homebrew/share/mcpbridge/`
+4. `/usr/local/share/mcpbridge/`
+
+`HOMEBREW_PREFIX` is not read. A failed home lookup uses `/tmp`
+as the home directory for the user path. Missing directories are
+skipped.
 
 Filename is irrelevant to identity — the daemon reads `name` from
 inside the file. Conventionally, file name matches `name` for

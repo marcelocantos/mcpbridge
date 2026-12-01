@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Hand-written POSIX Makefile. Deliberately boring so it keeps working
-# forever. No autotools, CMake, meson, or ninja. No -j: never pass -j to
-# make per the project conventions in CLAUDE.md.
+# forever. No autotools, CMake, meson, or ninja. Never pass -j.
+# This repo has no CLAUDE.md.
 
 PREFIX     ?= /usr/local
 VERSION    ?= 0.0.0-dev
@@ -20,9 +20,9 @@ CFLAGS     += -Isrc -Ivendor/cjson
 
 LDFLAGS    ?=
 
-# Platform detection. The watcher backend is picked at compile time
-# based on the host OS. Darwin -> kqueue, Linux -> inotify. Other
-# platforms are not supported.
+# Platform detection. The C wrapper has no watcher sources; the daemon
+# watches with fsnotify. Darwin and Linux build the same file list.
+# Other platforms are not supported.
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
     WATCH_SRC =

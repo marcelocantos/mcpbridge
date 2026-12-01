@@ -81,8 +81,11 @@ This launches `mcpbridge-daemon` under launchd (macOS) or systemd
 On a macOS host that runs its local services as hand-written
 LaunchAgents, run `./launchd/install.sh` from this checkout instead. It
 stops the Homebrew launchd job, loads the
-`com.marcelocantos.mcpbridge-daemon` LaunchAgent (which runs the
-installed binary), and logs to `~/.local/var/log/mcpbridge-daemon.log`.
+`com.marcelocantos.mcpbridge-daemon` LaunchAgent, and logs to
+`~/.local/var/log/mcpbridge-daemon.log`. The agent runs
+`launchd/run-mcpbridge-daemon.sh`: `MCPBRIDGE_DAEMON_BIN` when set,
+otherwise `daemon-pin`'s fixed copy when `daemon-pin` is installed,
+otherwise the Homebrew opt binary.
 Use `launchctl print gui/$(id -u)/com.marcelocantos.mcpbridge-daemon`
 to verify it, and replace subsequent `brew services restart mcpbridge`
 commands with
@@ -207,11 +210,10 @@ INFO conn: hello
 INFO conn: registered name=mnemo child_pid=... child_binary=...
 ```
 
-If `name=` shows up but `config_found` is `false` in the
-corresponding log lines (verbose mode), the registered name does
-not match any loaded config — check that the file's `name` field
-matches what the wrapper registers (which is the config's `name`,
-not the file path).
+`config_found` is on the `register_ok` envelope to the wrapper,
+not in that log line. A URL backend registers with an empty
+`child_binary`. The registered `name` is the config file's `name`
+field, not the file path.
 
 ## Quick start prompt
 
@@ -271,6 +273,10 @@ Options:
   -v, --verbose    extra logging
   --version        print version and exit
   --help           print this help and exit
+  --help-agent     print usage text, then the embedded copy of this guide
+
+The daemon's `--help-agent` includes this guide. The wrapper's
+`--help-agent` is still a short paraphrase and does not.
 
 Signals:
   SIGHUP           broadcast a manual reload to all connected wrappers
@@ -319,13 +325,13 @@ You have an old v0.3.0 config file. Edit it: set `"schema": 2` and
 add a `"command": "..."` (or `"url": "..."`) field describing the
 connection. See `docs/config-schema.md` for the migration recipe.
 
-**The wrapper registers but `reload` never arrives.** Check
-`config_found` in register_ok. If it is false, the config name
-doesn't match or the config file failed to parse. Check
-`$(brew --prefix)/var/log/mcpbridge-daemon.log` for parse errors.
-If `config_found=true` but reloads still don't arrive, confirm
-that `child_binary` on register points at the real binary that
-gets replaced on upgrade — the daemon watches that exact path.
+**The wrapper registers but `reload` never arrives.** The daemon
+log line is `conn: registered name=… child_binary=…`.
+`config_found` is on the `register_ok` envelope, not in that line.
+Parse errors are in the daemon log. A URL backend registers with
+an empty `child_binary`, so the watcher has nothing to track; a
+missing reload is not evidence that `config_found` was false. A
+stdio backend is watched at the `child_binary` path from register.
 
 **A tool call came back with error -32003 "backend cycled during
 call".** The backend was replaced while that call was still

@@ -26,16 +26,20 @@ Both sides resolve the path identically using this priority:
 1. `--socket PATH` (both binaries) — explicit override for testing.
 2. `$MCPBRIDGE_SOCKET` environment variable, if set and non-empty.
 3. Platform default:
-   - **macOS**: `$HOME/Library/Caches/mcpbridge/daemon.sock`
-   - **Linux**: `$XDG_RUNTIME_DIR/mcpbridge/daemon.sock` if
-     `$XDG_RUNTIME_DIR` is set and writable.
-4. Fallback (both platforms): `$TMPDIR/mcpbridge-$UID/daemon.sock`
+   - **macOS**: `$HOME/Library/Caches/mcpbridge/daemon.sock` when
+     `HOME` resolves. The resolver does not fall through to the
+     temp directory if that path is not writable.
+   - **Linux**: `$XDG_RUNTIME_DIR/mcpbridge/daemon.sock` when
+     `XDG_RUNTIME_DIR` is non-empty. The resolver does not probe
+     whether that directory is writable.
+4. Otherwise: `$TMPDIR/mcpbridge-$UID/daemon.sock`
    (or `/tmp/mcpbridge-$UID/daemon.sock` if `$TMPDIR` is unset).
+   This is the Linux path when `XDG_RUNTIME_DIR` is empty, and the
+   path for any other OS. It is not a macOS fallback.
 
-The daemon `mkdir -p`s the parent directory with mode `0700` and
-creates the socket with mode `0600`. Both are owned by the user
-running the daemon; the wrapper verifies ownership and mode on connect
-and refuses to use a socket it does not exclusively own.
+The daemon creates the parent directory with mode `0700` and the
+socket with mode `0600`. The wrapper dials the path. It does not
+stat the socket, and it does not refuse a mode other than `0600`.
 
 ## Connection lifecycle
 
@@ -141,10 +145,9 @@ changes on disk.
 }
 ```
 
-`name` is the config name — derived by the wrapper from
-`basename(argv[1])` (stdio mode) or from `--config NAME`. The daemon
-looks up `~/.config/mcpbridge/<name>.json` (and the share fallback) to
-find the upgrade metadata.
+`name` is the config file's `name` field. The daemon sets
+`config_found` from that lookup. It does not read upgrade metadata
+from the file.
 
 ### `register_ok` (daemon → wrapper)
 
@@ -155,7 +158,7 @@ find the upgrade metadata.
   "seq": 2,
   "ack_seq": 2,
   "config_found": true,
-  "polling": true
+  "polling": false
 }
 ```
 
@@ -169,9 +172,8 @@ watcher detects a binary change on disk, regardless of this field.
 
 ### `deregister` (wrapper → daemon)
 
-Sent by the wrapper at clean shutdown. The daemon removes the wrapper
-from its active set and MAY stop polling the corresponding server if
-no other wrappers are registered for the same `name`.
+Sent by the wrapper at clean shutdown. The daemon drops that
+connection's fsnotify watch. It does not poll.
 
 ```json
 {
@@ -188,9 +190,11 @@ for correctness.
 
 ### `reload` (daemon → wrapper)
 
-The daemon has installed a new version of the wrapped server. The
-wrapper should drain in-flight requests, stop the child, start a new
-child, replay `initialize`, diff the tool list, and resume.
+The daemon has seen the watched binary change, or received a manual
+SIGHUP. It does not install a build. The wrapper drains, cycles the
+backend, replays `initialize`, emits `tools/list_changed`,
+`prompts/list_changed`, and `resources/list_changed` unconditionally,
+and acks. It does not diff the tool list or `capabilities`.
 
 ```json
 {
@@ -224,9 +228,10 @@ and has answered `initialize`) or has failed.
 }
 ```
 
-`status` is one of `ok`, `drain_timeout`, `spawn_failed`,
-`init_failed`. On anything other than `ok`, the wrapper includes a
-`detail` string.
+`status` is `ok` on every ack the wrapper sends today. A replay
+that timed out still returns the FSM to `RUNNING` and acks `ok`.
+`drain_timeout`, `spawn_failed`, and `init_failed` are reserved
+names and are not produced yet.
 
 ### `shutdown` (daemon → wrapper)
 
@@ -278,9 +283,11 @@ treats a new connection from a known `name` as a fresh registration
 
 If the daemon dies mid-session, the wrapper's socket `read` returns
 EOF. The wrapper logs, closes its end, and re-enters the retry loop.
-Any `reload` notification that was in flight and not yet acked is
-lost — the next fsnotify event on the daemon side will re-detect
-the binary change and send a new `reload` after reconnect.
+A `reload` that was in flight is not retried. A binary that changes
+while the daemon is down is not detected on the next register: the
+watcher baselines the file as it is at `Track`. A later content
+change is required. A second `reload` that arrives while one cycle
+is in progress is ignored.
 
 ## Versioning
 

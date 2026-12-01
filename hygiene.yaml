@@ -510,11 +510,8 @@ items:
   - id: agent.repo-agents-md
     dim: agent
     desc: Repo-root AGENTS.md for coding-agent conventions
-    state: planned
+    state: present
     cadence: once-must-hold
     enforce: informational
     tier: 3
-    reason: >-
-      Product ships agents-guide.md (how to use mcpbridge). There is no
-      repo AGENTS.md/CLAUDE.md for contributors yet.
-    evidence: {absent: {file: {path: AGENTS.md}}}
+    evidence: {file: {path: AGENTS.md}}

@@ -35,7 +35,7 @@ class Mcpbridge < Formula
   # brew services start mcpbridge will launch this definition. The
   # daemon is resilient to being killed — brew services will
   # restart it automatically, which is exactly what we want for a
-  # long-lived upgrade poller.
+  # long-lived fsnotify watcher. It does not poll or install.
   service do
     run [opt_bin/"mcpbridge-daemon"]
     run_type :immediate
@@ -58,7 +58,7 @@ class Mcpbridge < Formula
       with mcpbridge:
         {
           "command": "#{opt_bin}/mcpbridge",
-          "args": ["--", "real-mcp-server", "--any", "--flags"]
+          "args": ["connect", "~/.config/mcpbridge/<name>.json"]
         }
 
       See #{homepage}/blob/master/docs/packaging.md for details.

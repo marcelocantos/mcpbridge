@@ -10,9 +10,9 @@
  * <path>` and exposes the connection metadata the wrapper needs:
  * name, plus either a stdio command+args or an http url.
  *
- * The daemon-only fields (source/upgrade/check_interval) are
- * ignored here — the daemon validates them on its side, and the
- * wrapper has no business duplicating that work.
+ * Unknown JSON fields, including the retired source, upgrade, and
+ * check_interval keys, are ignored. The daemon does not validate
+ * them.
  *
  * Authoritative schema reference: docs/config-schema.md. */
 

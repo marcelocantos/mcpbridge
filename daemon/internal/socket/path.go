@@ -17,8 +17,10 @@ import (
 //
 //  1. $MCPBRIDGE_SOCKET (explicit override; also used by tests)
 //  2. macOS: $HOME/Library/Caches/mcpbridge/daemon.sock
-//     Linux: $XDG_RUNTIME_DIR/mcpbridge/daemon.sock (if set and writable)
-//  3. Fallback on any platform: $TMPDIR/mcpbridge-$UID/daemon.sock
+//     (no temp fallback when HOME resolves, and no writability probe)
+//     Linux: $XDG_RUNTIME_DIR/mcpbridge/daemon.sock when the variable
+//     is non-empty (writability is not probed)
+//  3. Otherwise: $TMPDIR/mcpbridge-$UID/daemon.sock
 //     (or /tmp/mcpbridge-$UID/daemon.sock when TMPDIR is unset)
 //
 // This is a pure path computation; it does not create the parent

@@ -73,7 +73,10 @@ ls -l ~/Library/Caches/mcpbridge/daemon.sock
 The installer renders `launchd/com.marcelocantos.mcpbridge-daemon.plist`
 into `~/Library/LaunchAgents/`, stops the Homebrew launchd job, removes
 any old supervisord program of the same name, and loads the agent in the
-user's GUI domain. It runs the installed Homebrew daemon. The expected
+user's GUI domain. The agent runs `launchd/run-mcpbridge-daemon.sh`.
+That script uses `MCPBRIDGE_DAEMON_BIN` when set, otherwise
+`daemon-pin`'s fixed copy of the Homebrew release when `daemon-pin`
+is installed, otherwise the Homebrew opt binary. The expected
 state is `running`, with the Homebrew service stopped. Logs go to
 `~/.local/var/log/mcpbridge-daemon.log`. Re-running the installer is safe.
 Set `LAUNCHD_SKIP_LOAD=1` to render the plist without loading it.
@@ -168,29 +171,20 @@ You have an old v0.3.0 config file. Edit it: set `"schema": 2` and
 add a `"command": "..."` (stdio) or `"url": "..."` (HTTP) field
 describing the connection. See `docs/config-schema.md`.
 
-**Reloads never happen.** Check that `config_found=true` on
-register:
-
-```sh
-MCPBRIDGE_SOCKET=... mcpbridge -v connect /path/to/config.json 2>&1 | grep registered
-```
-
-If `config_found=false`, the config name doesn't match what the
-wrapper is registering as. The daemon watches the `child_binary`
-path the wrapper reports at register time — confirm that path
-points at the real binary on disk.
+**Reloads never happen.** The daemon log line is
+`conn: registered name=… child_binary=…`. `config_found` is on
+the `register_ok` envelope to the wrapper, not in that log line.
+A URL backend registers with an empty `child_binary`; the watcher
+then has nothing to track, so a missing reload is not evidence
+that `config_found` was false. A stdio backend's `child_binary`
+is the path the watcher tracks.
 
 ## Release workflow (for maintainers)
 
-See `packaging/homebrew/mcpbridge.rb`. On each release:
-
-1. Cut a tag: `git tag v0.1.0 && git push --tags`
-2. GitHub creates a source tarball at
-   `https://github.com/marcelocantos/mcpbridge/archive/refs/tags/v0.1.0.tar.gz`
-3. `shasum -a 256` the tarball
-4. Update `url` and `sha256` in `packaging/homebrew/mcpbridge.rb`
-5. Copy the updated formula into `marcelocantos/homebrew-tap/Formula/`
-6. Push the tap. Users `brew update && brew upgrade mcpbridge`.
-
-Automating this with a GitHub Actions release workflow is a
-follow-up task.
+Tag a release. `.github/workflows/release.yml` builds the three
+platform tarballs and homebrew-releaser updates
+`marcelocantos/homebrew-tap`. `packaging/homebrew/mcpbridge.rb` in
+this repo is a template (placeholder sha256, old caveats) and is
+not the formula users install. The releaser sets `skip_checksum`,
+so the template's `REPLACE_ME_ON_RELEASE` digest is not what the
+tap publishes.
