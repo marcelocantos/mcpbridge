@@ -37,6 +37,8 @@ for bin in "$WRAPPER" "$DAEMON" "$CHILD"; do
 done
 
 SOCK="/tmp/mcpb-death-$$.sock"
+CFGDIR=$(mktemp -d -t mcpbridge-death-cfg.XXXXXX)
+export MCPBRIDGE_CONFIG_DIR="$CFGDIR"
 WRAPPER_OUT=$(mktemp -t mcpbridge-death.XXXXXX)
 WRAPPER_ERR=$(mktemp -t mcpbridge-death.XXXXXX)
 DAEMON_ERR=$(mktemp -t mcpbridge-death.XXXXXX)
@@ -63,6 +65,7 @@ cleanup() {
         return
     fi
     rm -f "$WRAPPER_OUT" "$WRAPPER_ERR" "$DAEMON_ERR" "$INPUT_FIFO" "$SOCK" "$CONFIG_FILE"
+    rm -rf "$CFGDIR"
 }
 trap cleanup EXIT
 
@@ -115,8 +118,12 @@ sleep 0.4
 kill -HUP "$DAEMON_PID"
 sleep 0.4
 
-CHILD_PID=$(pgrep -P "$WRAPPER_PID" || true)
-[ -n "$CHILD_PID" ] || fail "could not find the wrapper's child process"
+# The wrapper's direct child is the parent-death monitor. Kill the
+# MCP server (its child), not the monitor.
+MON_PID=$(pgrep -P "$WRAPPER_PID" || true)
+[ -n "$MON_PID" ] || fail "could not find the wrapper's child process"
+CHILD_PID=$(pgrep -P "$MON_PID" || true)
+[ -n "$CHILD_PID" ] || fail "could not find the stdio server process"
 kill -KILL $CHILD_PID
 
 # Respawn + replay initialize needs a moment.

@@ -5,6 +5,7 @@
 #define MCPBRIDGE_UTIL_H
 
 #include <stddef.h>
+#include <signal.h>
 
 /* Program version string, set at build time via -DMCPBRIDGE_VERSION=... */
 #ifndef MCPBRIDGE_VERSION
@@ -27,5 +28,11 @@ void *xmalloc(size_t n);
 void *xcalloc(size_t nmemb, size_t size);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
+
+/* Process-wide shutdown flag. The wrapper's SIGINT/SIGTERM handler
+ * sets it. Blocking reads check it so a signal during a tool call
+ * returns instead of being swallowed and retried. */
+void mcpbridge_request_shutdown(void);
+int mcpbridge_shutdown_requested(void);
 
 #endif /* MCPBRIDGE_UTIL_H */

@@ -142,8 +142,19 @@ struct daemon_client *daemon_client_new(const char *sock_path) {
     }
     memcpy(addr.sun_path, sock_path, plen + 1);
 
+    /* SOCK_CLOEXEC is not in this SDK under _POSIX_C_SOURCE=200809L.
+     * The wrapper is single-threaded here, so fcntl before connect
+     * is the same close-on-exec: a later stdio fork/exec must not
+     * inherit the daemon connection. */
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd == -1) {
+        return NULL;
+    }
+    int fdflags = fcntl(fd, F_GETFD);
+    if (fdflags == -1 || fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) == -1) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
         return NULL;
     }
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {

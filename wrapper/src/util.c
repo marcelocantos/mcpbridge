@@ -7,6 +7,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static volatile sig_atomic_t shutdown_requested = 0;
+
+void mcpbridge_request_shutdown(void) {
+    shutdown_requested = 1;
+}
+
+int mcpbridge_shutdown_requested(void) {
+    return shutdown_requested != 0;
+}
+
 int str_eq(const char *a, const char *b) {
     if (a == NULL || b == NULL) {
         return 0;

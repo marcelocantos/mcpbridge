@@ -58,7 +58,9 @@ fail() {
     exit 1
 }
 
-"$BIN" -v connect "$CFG" <"$INPUT_FIFO" >"$OUT" 2>"$ERR" &
+# Absent socket: this test must not dial the installed daemon.
+MCPBRIDGE_SOCKET="/tmp/mcpb-death-run-$$.sock" \
+    "$BIN" -v connect "$CFG" <"$INPUT_FIFO" >"$OUT" 2>"$ERR" &
 WRAPPER_PID=$!
 
 exec 3<>"$INPUT_FIFO"
@@ -79,8 +81,13 @@ while [ $i -lt 40 ]; do
 done
 grep -q '"id":1' "$OUT" || fail "initialize never completed; FSM is not RUNNING"
 
-CHILD_PID=$(pgrep -P "$WRAPPER_PID" || true)
-[ -n "$CHILD_PID" ] || fail "could not find the wrapper's child process"
+# The wrapper's direct child is the parent-death monitor. The MCP
+# server is that monitor's child; killing the monitor orphans it
+# and leaves the wrapper running.
+MON_PID=$(pgrep -P "$WRAPPER_PID" || true)
+[ -n "$MON_PID" ] || fail "could not find the wrapper's child process"
+CHILD_PID=$(pgrep -P "$MON_PID" || true)
+[ -n "$CHILD_PID" ] || fail "could not find the stdio server process"
 
 kill -KILL $CHILD_PID
 

@@ -7,11 +7,16 @@
 #include "mcp.h"
 #include "util.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -20,11 +25,16 @@
 struct stdio_self {
     const char       *cmd;
     char *const      *argv;
-    pid_t             pid;         /* -1 if not started or already reaped */
-    int               stdin_fd;    /* parent-side write end of child's stdin */
-    int               stdout_fd;   /* parent-side read  end of child's stdout */
-    int               reader_live; /* 1 when `reader` is initialised */
-    struct mcp_reader reader;      /* framing buffer for pump() */
+    pid_t             pid;          /* server pid, or -1 */
+    pid_t             monitor_pid;  /* parent of the server, or -1 */
+    int               death_fd;     /* wrapper's write end; EOF means we died */
+    int               status_fd;    /* monitor writes the server's wait status */
+    int               status_got;   /* bytes of the status word read so far */
+    unsigned char     status_bytes[sizeof(int32_t)];
+    int               stdin_fd;     /* parent-side write end of child's stdin */
+    int               stdout_fd;    /* parent-side read  end of child's stdout */
+    int               reader_live;  /* 1 when `reader` is initialised */
+    struct mcp_reader reader;       /* framing buffer for pump() */
 };
 
 /* ---------- fd plumbing helpers ---------- */
@@ -61,6 +71,185 @@ static void close_fd(int *fd) {
     if (*fd >= 0) {
         close(*fd);
         *fd = -1;
+    }
+}
+
+static int read_full(int fd, void *buf, size_t n) {
+    char *p = buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r == 0) {
+            errno = EPIPE;
+            return -1;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int fd_kept(const int *keep, int nkeep, int fd) {
+    for (int i = 0; i < nkeep; i++) {
+        if (keep[i] == fd) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* List currently open descriptors. Closing while readdir runs mutates
+ * the directory, so the numbers are snapshotted first. The directory
+ * fd itself is omitted; the caller closedir's it. Returns 0 and a
+ * malloc'd list the caller frees, or -1. */
+static int snapshot_open_fds(const char *dirpath, int **out, int *nout) {
+    DIR *dir = opendir(dirpath);
+    if (dir == NULL) {
+        return -1;
+    }
+    int self = dirfd(dir);
+    size_t cap = 32;
+    size_t n = 0;
+    int *fds = malloc(cap * sizeof(fds[0]));
+    if (fds == NULL) {
+        closedir(dir);
+        return -1;
+    }
+    int failed = 0;
+    errno = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        char *end = NULL;
+        errno = 0;
+        long value = strtol(ent->d_name, &end, 10);
+        if (end == ent->d_name || *end != '\0') {
+            continue;
+        }
+        if (value < 0 || value > INT_MAX) {
+            continue;
+        }
+        int fd = (int)value;
+        if (fd == self) {
+            continue;
+        }
+        if (n == cap) {
+            if (cap > (SIZE_MAX / 2) / sizeof(fds[0])) {
+                failed = 1;
+                break;
+            }
+            cap *= 2;
+            int *grown = realloc(fds, cap * sizeof(fds[0]));
+            if (grown == NULL) {
+                failed = 1;
+                break;
+            }
+            fds = grown;
+        }
+        fds[n++] = fd;
+        errno = 0;
+    }
+    if (errno != 0) {
+        failed = 1;
+    }
+    closedir(dir);
+    if (failed) {
+        free(fds);
+        return -1;
+    }
+    *out = fds;
+    *nout = (int)n;
+    return 0;
+}
+
+/* Drop every fd the monitor must not hold. FD_CLOEXEC does not fire
+ * on fork, and this process does not exec, so an inherited daemon
+ * socket would stay open here for the life of the child. Listing
+ * /dev/fd (or /proc/self/fd) visits the open descriptors rather than
+ * a prefix of RLIMIT_NOFILE, so a high limit cannot hide one. */
+static void close_fds_except(const int *keep, int nkeep) {
+    int *open_fds = NULL;
+    int nopen = 0;
+    if (snapshot_open_fds("/dev/fd", &open_fds, &nopen) != 0
+        && snapshot_open_fds("/proc/self/fd", &open_fds, &nopen) != 0) {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) != 0
+            || rl.rlim_cur == RLIM_INFINITY
+            || rl.rlim_cur == 0
+            || rl.rlim_cur > (rlim_t)INT_MAX) {
+            /* A walk of an infinite ceiling cannot be finished, and
+             * stopping early is how the daemon socket used to leak.
+             * Refuse to run the child with inherited descriptors. */
+            log_error("stdio: cannot list open descriptors; refusing to keep inherited fds");
+            _exit(127);
+        }
+        int max_fd = (int)rl.rlim_cur;
+        for (int fd = 0; fd < max_fd; fd++) {
+            if (!fd_kept(keep, nkeep, fd)) {
+                close(fd);
+            }
+        }
+        return;
+    }
+    for (int i = 0; i < nopen; i++) {
+        if (!fd_kept(keep, nkeep, open_fds[i])) {
+            close(open_fds[i]);
+        }
+    }
+    free(open_fds);
+}
+
+/* Parent of the MCP server. The wrapper holds the write end of
+ * death_rd's pipe. When the wrapper is SIGKILLed that end closes,
+ * this process SIGTERMs the server and waitpids it. stdio_stop cannot
+ * run after SIGKILL, so it is not the mechanism. A normal server exit
+ * is reported to the wrapper as the wait status. */
+static void monitor_run(int death_rd, int status_wr, pid_t server) {
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGPIPE, SIG_IGN);
+    for (;;) {
+        struct pollfd pfd = { .fd = death_rd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 50);
+        int wrapper_dead = 0;
+        if (pr > 0) {
+            char b;
+            ssize_t n = read(death_rd, &b, 1);
+            if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                wrapper_dead = 1;
+            }
+        } else if (pr < 0 && errno != EINTR) {
+            wrapper_dead = 1;
+        }
+        int st = 0;
+        pid_t r = waitpid(server, &st, WNOHANG);
+        if (r == server) {
+            int32_t out = (int32_t)st;
+            (void)!write(status_wr, &out, sizeof(out));
+            _exit(0);
+        }
+        if (!wrapper_dead) {
+            continue;
+        }
+        kill(server, SIGTERM);
+        r = 0;
+        for (int i = 0; i < 50; i++) {
+            r = waitpid(server, &st, WNOHANG);
+            if (r == server || (r == -1 && errno == ECHILD)) break;
+            struct timespec ts = { .tv_nsec = 10 * 1000 * 1000L };
+            nanosleep(&ts, NULL);
+        }
+        if (r != server) {
+            kill(server, SIGKILL);
+            do {
+                r = waitpid(server, &st, 0);
+            } while (r == -1 && errno == EINTR);
+        }
+        int32_t out = (int32_t)st;
+        (void)!write(status_wr, &out, sizeof(out));
+        _exit(0);
     }
 }
 
@@ -102,129 +291,233 @@ static int stdio_start(void *vself) {
         return -1;
     }
 
-    pid_t pid = fork();
-    if (pid == -1) {
+    int death_pipe[2] = {-1, -1};
+    int status_pipe[2] = {-1, -1};
+    if (make_pipe_cloexec(death_pipe) == -1 || make_pipe_cloexec(status_pipe) == -1) {
+        int saved = errno;
+        log_error("stdio_start: monitor pipe failed: %s", strerror(saved));
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(death_pipe[0]);
+        close(death_pipe[1]);
+        close(status_pipe[0]);
+        close(status_pipe[1]);
+        errno = saved;
+        return -1;
+    }
+
+    pid_t mon = fork();
+    if (mon == -1) {
         int saved = errno;
         log_error("stdio_start: fork failed: %s", strerror(saved));
         close(in_pipe[0]);
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
+        close(death_pipe[0]);
+        close(death_pipe[1]);
+        close(status_pipe[0]);
+        close(status_pipe[1]);
         errno = saved;
         return -1;
     }
 
-    if (pid == 0) {
-        /* Child. Plumb stdin/stdout and exec. Never return. */
-        if (dup2(in_pipe[0], STDIN_FILENO) == -1) {
+    if (mon == 0) {
+        /* Monitor. Parent of the server, so a SIGKILL of the wrapper
+         * still leaves someone who can reap the server. */
+        close(death_pipe[1]);
+        close(status_pipe[0]);
+        int keep[] = {
+            death_pipe[0], status_pipe[1],
+            in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1],
+            STDERR_FILENO,
+        };
+        close_fds_except(keep, (int)(sizeof(keep) / sizeof(keep[0])));
+        pid_t srv = fork();
+        if (srv == -1) {
+            int32_t bad = -1;
+            (void)!write(status_pipe[1], &bad, sizeof(bad));
             _exit(127);
         }
-        if (dup2(out_pipe[1], STDOUT_FILENO) == -1) {
+        if (srv == 0) {
+            if (dup2(in_pipe[0], STDIN_FILENO) == -1) _exit(127);
+            if (dup2(out_pipe[1], STDOUT_FILENO) == -1) _exit(127);
+            int extras[] = {
+                in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1],
+                death_pipe[0], status_pipe[1],
+            };
+            for (size_t i = 0; i < sizeof(extras) / sizeof(extras[0]); i++) {
+                if (extras[i] > STDERR_FILENO) close(extras[i]);
+            }
+            execvp(s->cmd, s->argv);
+            const char msg1[] = "mcpbridge: exec failed: ";
+            (void)!write(STDERR_FILENO, msg1, sizeof(msg1) - 1);
+            (void)!write(STDERR_FILENO, s->cmd, strlen(s->cmd));
+            (void)!write(STDERR_FILENO, "\n", 1);
             _exit(127);
         }
-        /* Close the duplicated originals — they're FD_CLOEXEC but
-         * we're pre-exec, so we need to close them explicitly. */
         close(in_pipe[0]);
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
-        /* stderr is inherited unchanged. */
-        execvp(s->cmd, s->argv);
-        /* exec failed. Write a minimal message directly to our
-         * inherited stderr so the user sees something useful. */
-        const char msg1[] = "mcpbridge: exec failed: ";
-        (void)!write(STDERR_FILENO, msg1, sizeof(msg1) - 1);
-        (void)!write(STDERR_FILENO, s->cmd, strlen(s->cmd));
-        (void)!write(STDERR_FILENO, "\n", 1);
-        _exit(127);
+        int32_t sp = (int32_t)srv;
+        if (write(status_pipe[1], &sp, sizeof(sp)) != (ssize_t)sizeof(sp)) {
+            kill(srv, SIGKILL);
+            _exit(127);
+        }
+        monitor_run(death_pipe[0], status_pipe[1], srv);
+        _exit(0);
     }
 
-    /* Parent. Close the child ends and keep the parent ends. */
+    /* Wrapper. Keep the parent ends and the death-pipe write end. */
     close(in_pipe[0]);
     close(out_pipe[1]);
+    close(death_pipe[0]);
+    close(status_pipe[1]);
 
-    s->stdin_fd  = in_pipe[1];
-    s->stdout_fd = out_pipe[0];
-    s->pid       = pid;
+    int32_t sp = -1;
+    if (read_full(status_pipe[0], &sp, sizeof(sp)) != 0 || sp <= 0) {
+        int saved = errno != 0 ? errno : ECHILD;
+        kill(mon, SIGKILL);
+        waitpid(mon, NULL, 0);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(death_pipe[1]);
+        close(status_pipe[0]);
+        errno = saved;
+        log_error("stdio_start: monitor did not report a server pid");
+        return -1;
+    }
+    int fl = fcntl(status_pipe[0], F_GETFL, 0);
+    if (fl >= 0) {
+        fcntl(status_pipe[0], F_SETFL, fl | O_NONBLOCK);
+    }
+
+    s->stdin_fd     = in_pipe[1];
+    s->stdout_fd    = out_pipe[0];
+    s->pid          = (pid_t)sp;
+    s->monitor_pid  = mon;
+    s->death_fd     = death_pipe[1];
+    s->status_fd    = status_pipe[0];
+    s->status_got   = 0;
 
     /* Fresh framing buffer for this child. A previous stop() may
      * have left a reader behind holding partial bytes from the old
      * child; those are meaningless against a new child. */
     reader_reset(s);
 
-    log_debug("stdio_start: spawned %s (pid %d)", s->cmd, (int)pid);
+    log_debug("stdio_start: spawned %s (pid %d, monitor %d)",
+              s->cmd, (int)s->pid, (int)s->monitor_pid);
     return 0;
 }
 
-/* Wait for the child to exit with a bounded, crude poll. Returns 1
- * if reaped, 0 if still alive after the deadline. */
-static int waitpid_with_deadline(pid_t pid, int *status, int timeout_ms) {
-    const int step_ms = 10;
+/* Read the monitor's wait-status word. 1 = got it, 0 = not yet,
+ * -1 = the status pipe failed. timeout_ms 0 is a single non-blocking
+ * try. The server is the monitor's child, so the wrapper cannot
+ * waitpid it. */
+static int take_status(struct stdio_self *s, int timeout_ms, int *st) {
+    if (s->status_fd < 0) {
+        errno = ECHILD;
+        return -1;
+    }
     int waited = 0;
-    while (waited < timeout_ms) {
-        pid_t r = waitpid(pid, status, WNOHANG);
-        if (r == pid) {
-            return 1;
-        }
-        if (r == -1) {
-            if (errno == EINTR) {
+    for (;;) {
+        while (s->status_got < (int)sizeof(int32_t)) {
+            ssize_t r = read(s->status_fd,
+                             s->status_bytes + s->status_got,
+                             sizeof(int32_t) - (size_t)s->status_got);
+            if (r > 0) {
+                s->status_got += (int)r;
                 continue;
             }
+            if (r == 0) {
+                errno = EPIPE;
+                return -1;
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             return -1;
         }
-        /* r == 0: still running. */
-        struct timespec ts = {
-            .tv_sec  = step_ms / 1000,
-            .tv_nsec = (step_ms % 1000) * 1000000L,
-        };
-        nanosleep(&ts, NULL);
-        waited += step_ms;
+        if (s->status_got == (int)sizeof(int32_t)) {
+            int32_t v = 0;
+            memcpy(&v, s->status_bytes, sizeof(v));
+            s->status_got = 0;
+            *st = (int)v;
+            return 1;
+        }
+        if (waited >= timeout_ms) return 0;
+        int slice = timeout_ms - waited;
+        if (slice > 50) slice = 50;
+        struct pollfd pfd = { .fd = s->status_fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, slice);
+        if (pr < 0 && errno == EINTR) continue;
+        waited += slice;
     }
-    return 0;
+}
+
+static void finish_monitor(struct stdio_self *s) {
+    if (s->monitor_pid > 0) {
+        int waited = 0;
+        while (waited < 1500) {
+            pid_t r = waitpid(s->monitor_pid, NULL, WNOHANG);
+            if (r == s->monitor_pid || (r == -1 && errno == ECHILD)) {
+                s->monitor_pid = -1;
+                break;
+            }
+            if (r == -1 && errno == EINTR) continue;
+            struct timespec ts = { .tv_nsec = 10 * 1000 * 1000L };
+            nanosleep(&ts, NULL);
+            waited += 10;
+        }
+        if (s->monitor_pid > 0) {
+            kill(s->monitor_pid, SIGKILL);
+            while (waitpid(s->monitor_pid, NULL, 0) == -1 && errno == EINTR) {
+            }
+            s->monitor_pid = -1;
+        }
+    }
+    close_fd(&s->death_fd);
+    close_fd(&s->status_fd);
+    s->status_got = 0;
 }
 
 static int stdio_stop(void *vself) {
     struct stdio_self *s = vself;
     /* Close stdin first so the child sees EOF and (hopefully) exits
-     * gracefully. Then escalate. */
+     * gracefully. Then escalate. The monitor waitpids the server and
+     * writes the status; we do not waitpid the server ourselves. */
     close_fd(&s->stdin_fd);
 
-    if (s->pid == -1) {
+    if (s->pid == -1 && s->monitor_pid <= 0) {
         close_fd(&s->stdout_fd);
+        finish_monitor(s);
         return 0;
     }
 
     int status = 0;
-    int r;
-
-    /* 200 ms grace for a clean exit on EOF. */
-    r = waitpid_with_deadline(s->pid, &status, 200);
-    if (r == -1 && errno != ECHILD) {
-        log_warn("stdio_stop: waitpid error: %s", strerror(errno));
+    int r = take_status(s, 200, &status);
+    if (r == 0 && s->pid > 0) {
+        log_debug("stdio_stop: SIGTERM pid %d", (int)s->pid);
+        kill(s->pid, SIGTERM);
+        r = take_status(s, 500, &status);
     }
-    if (r == 1 || (r == -1 && errno == ECHILD)) {
-        goto done;
+    if (r == 0 && s->pid > 0) {
+        log_warn("stdio_stop: SIGKILL pid %d", (int)s->pid);
+        kill(s->pid, SIGKILL);
+        r = take_status(s, 500, &status);
     }
-
-    /* Still alive — politely ask it to leave. */
-    log_debug("stdio_stop: SIGTERM pid %d", (int)s->pid);
-    kill(s->pid, SIGTERM);
-    r = waitpid_with_deadline(s->pid, &status, 500);
-    if (r == 1 || (r == -1 && errno == ECHILD)) {
-        goto done;
-    }
-
-    /* Refuses to die — force it. */
-    log_warn("stdio_stop: SIGKILL pid %d", (int)s->pid);
-    kill(s->pid, SIGKILL);
-    r = waitpid_with_deadline(s->pid, &status, 500);
     if (r == 0) {
         log_error("stdio_stop: child %d did not die even after SIGKILL",
                   (int)s->pid);
+        /* Closing the death pipe makes the monitor finish the reap
+         * if our signals did not. */
+        close_fd(&s->death_fd);
     }
 
-done:
     s->pid = -1;
+    finish_monitor(s);
     close_fd(&s->stdout_fd);
     return 0;
 }
@@ -346,12 +639,16 @@ struct transport *transport_stdio_new(const char *cmd, char *const argv[]) {
         return NULL;
     }
     struct stdio_self *s = xcalloc(1, sizeof(*s));
-    s->cmd         = cmd;
-    s->argv        = argv;
-    s->pid         = -1;
-    s->stdin_fd    = -1;
-    s->stdout_fd   = -1;
-    s->reader_live = 0;
+    s->cmd          = cmd;
+    s->argv         = argv;
+    s->pid          = -1;
+    s->monitor_pid  = -1;
+    s->death_fd     = -1;
+    s->status_fd    = -1;
+    s->status_got   = 0;
+    s->stdin_fd     = -1;
+    s->stdout_fd    = -1;
+    s->reader_live  = 0;
 
     struct transport *t = xcalloc(1, sizeof(*t));
     t->ops  = &stdio_ops;
@@ -377,17 +674,14 @@ int transport_stdio_reap(struct transport *t, int *status) {
         return 0;
     }
     int st = 0;
-    pid_t r;
-    do {
-        r = waitpid(s->pid, &st, WNOHANG);
-    } while (r == -1 && errno == EINTR);
+    int r = take_status(s, 0, &st);
     if (r == 0) {
         return 0;
     }
-    if (r == -1) {
-        if (errno == ECHILD) {
-            /* Nothing to reap — treat as already-dead. */
+    if (r < 0) {
+        if (errno == ECHILD || errno == EPIPE) {
             s->pid = -1;
+            finish_monitor(s);
             if (status != NULL) {
                 *status = 0;
             }
@@ -396,6 +690,7 @@ int transport_stdio_reap(struct transport *t, int *status) {
         return -1;
     }
     s->pid = -1;
+    finish_monitor(s);
     if (status != NULL) {
         *status = st;
     }

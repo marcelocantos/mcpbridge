@@ -39,6 +39,8 @@ for bin in "$WRAPPER" "$DAEMON" "$HTTP_SERVER"; do
 done
 
 SOCK="/tmp/mcpb-daemon-outage-$$.sock"
+CFGDIR=$(mktemp -d -t mcpbridge-daemon-outage-cfg.XXXXXX)
+export MCPBRIDGE_CONFIG_DIR="$CFGDIR"
 WRAPPER_OUT=$(mktemp -t mcpbridge-daemon-outage.XXXXXX)
 WRAPPER_ERR=$(mktemp -t mcpbridge-daemon-outage.XXXXXX)
 DAEMON_ERR=$(mktemp -t mcpbridge-daemon-outage.XXXXXX)
@@ -58,6 +60,7 @@ cleanup() {
         return
     fi
     rm -f "$WRAPPER_OUT" "$WRAPPER_ERR" "$DAEMON_ERR" "$SERVER_OUT" "$SERVER_ERR" "$INPUT_FIFO" "$SOCK" "$CONFIG_FILE"
+    rm -rf "$CFGDIR"
 }
 trap cleanup EXIT
 

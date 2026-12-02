@@ -39,6 +39,8 @@ for bin in "$WRAPPER" "$DAEMON" "$HTTP_SERVER"; do
 done
 
 SOCK="/tmp/mcpb-http-reload-$$.sock"
+CFGDIR=$(mktemp -d -t mcpbridge-http-reload-cfg.XXXXXX)
+export MCPBRIDGE_CONFIG_DIR="$CFGDIR"
 WRAPPER_OUT=$(mktemp -t mcpbridge-http-reload.XXXXXX)
 WRAPPER_ERR=$(mktemp -t mcpbridge-http-reload.XXXXXX)
 DAEMON_ERR=$(mktemp -t mcpbridge-http-reload.XXXXXX)
@@ -58,6 +60,7 @@ cleanup() {
         return
     fi
     rm -f "$WRAPPER_OUT" "$WRAPPER_ERR" "$DAEMON_ERR" "$SERVER_OUT" "$SERVER_ERR" "$INPUT_FIFO" "$SOCK" "$CONFIG_FILE"
+    rm -rf "$CFGDIR"
 }
 trap cleanup EXIT
 

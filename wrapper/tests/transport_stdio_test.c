@@ -17,11 +17,13 @@
 #include "../src/transport_stdio.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -282,6 +284,98 @@ static void test_payload_over_cap(void) {
     transport_destroy(t);
 }
 
+/* The monitor used to stop at descriptor 256 whenever RLIMIT_NOFILE
+ * was infinite or at least this large, so a daemon socket numbered
+ * 256 or higher stayed open for the life of the child. 512 is above
+ * that old ceiling. The soft limit is raised into the range the old
+ * code refused to scan (infinite, or at least k_skipped_nofile). */
+enum {
+    k_inherited_fd_floor = 512,
+    k_skipped_nofile     = 100000
+};
+
+static void test_monitor_closes_high_fd(void) {
+    struct rlimit saved;
+    int have_saved = getrlimit(RLIMIT_NOFILE, &saved) == 0;
+    CHECK(have_saved, "read RLIMIT_NOFILE");
+
+    if (have_saved) {
+        struct rlimit high = saved;
+        high.rlim_cur = RLIM_INFINITY;
+        if (setrlimit(RLIMIT_NOFILE, &high) != 0) {
+            high.rlim_cur = k_skipped_nofile;
+            CHECK(setrlimit(RLIMIT_NOFILE, &high) == 0,
+                  "raise RLIMIT_NOFILE into the range the old cap skipped");
+        }
+    }
+
+    int probe[2] = {-1, -1};
+    int high_fd = -1;
+    if (pipe(probe) != 0) {
+        CHECK(0, "probe pipe");
+    } else {
+        high_fd = fcntl(probe[1], F_DUPFD, k_inherited_fd_floor);
+        CHECK(high_fd >= k_inherited_fd_floor,
+              "opened a descriptor at or above 512");
+        if (probe[1] != high_fd) {
+            close(probe[1]);
+            probe[1] = -1;
+        }
+    }
+
+    char *argv[] = { (char *)"./tests/fake_echo", NULL };
+    struct transport *t = NULL;
+    if (high_fd >= k_inherited_fd_floor) {
+        t = transport_stdio_new("./tests/fake_echo", argv);
+        CHECK(t != NULL, "transport created");
+        if (t != NULL) {
+            int rc = transport_start(t);
+            CHECK(rc == 0, "transport started with the high descriptor open");
+            if (rc == 0) {
+                pid_t server = transport_stdio_pid(t);
+                CHECK(server > 0 && kill(server, 0) == 0,
+                      "server is still running, so EOF is not its exit");
+            }
+        }
+    }
+
+    /* Drop our copy. The monitor inherited the write end. If it
+     * closed that end, the read end is at EOF while the server is
+     * still alive. A surviving copy (the old 256 cap, or no close
+     * at all) leaves the poll idle. */
+    if (high_fd >= 0) {
+        close(high_fd);
+        high_fd = -1;
+    }
+
+    if (probe[0] >= 0 && t != NULL && transport_stdio_pid(t) > 0) {
+        struct pollfd pfd = { .fd = probe[0], .events = POLLIN };
+        int pr = poll(&pfd, 1, 1000);
+        pid_t server = transport_stdio_pid(t);
+        CHECK(server > 0 && kill(server, 0) == 0,
+              "server still running after the probe");
+        CHECK(pr == 1, "probe read end is readable once the monitor closes the high fd");
+        char discard;
+        ssize_t n = -1;
+        if (pr == 1) {
+            n = read(probe[0], &discard, 1);
+        }
+        CHECK(n == 0, "high descriptor is closed in the monitor (EOF, not a leftover byte)");
+    }
+
+    if (probe[0] >= 0) {
+        close(probe[0]);
+    }
+    if (t != NULL) {
+        transport_destroy(t);
+    }
+    if (have_saved) {
+        if (setrlimit(RLIMIT_NOFILE, &saved) != 0) {
+            CHECK(0, "restore RLIMIT_NOFILE");
+        }
+    }
+}
+
 int main(void) {
     install_watchdog();
 
@@ -289,6 +383,7 @@ int main(void) {
     test_destroy_without_start();
     test_exec_failure();
     test_payload_over_cap();
+    test_monitor_closes_high_fd();
 
     if (fail_count > 0) {
         fprintf(stderr, "%d transport_stdio_test assertion(s) failed\n", fail_count);

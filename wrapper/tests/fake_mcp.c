@@ -15,11 +15,22 @@
 
 #include "cJSON.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/* FAKE_MCP_IGNORE_EOF=1: stay up after stdin closes, and ignore
+ * SIGPIPE. e2e_sigkill_reap_test uses this so the process disappears
+ * only when the parent-death monitor kills it. A child that exits on
+ * EOF makes that test pass with the monitor removed. */
+static int ignore_stdin_eof(void) {
+    const char *v = getenv("FAKE_MCP_IGNORE_EOF");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
 
 /* Write one line to stdout, terminated with '\n', and flush. */
 static void emit(cJSON *obj) {
@@ -174,6 +185,10 @@ int main(void) {
      * for the wrapper event loop to see our responses before the
      * test pipeline closes stdin. */
     setvbuf(stdout, NULL, _IOLBF, 0);
+    int hold_on_eof = ignore_stdin_eof();
+    if (hold_on_eof) {
+        signal(SIGPIPE, SIG_IGN);
+    }
 
     size_t cap = 4096;
     size_t len = 0;
@@ -186,9 +201,17 @@ int main(void) {
     for (;;) {
         ssize_t r = read(STDIN_FILENO, chunk, sizeof(chunk));
         if (r == 0) {
+            if (hold_on_eof) {
+                for (;;) {
+                    pause();
+                }
+            }
             break;
         }
         if (r < 0) {
+            if (hold_on_eof && errno == EINTR) {
+                continue;
+            }
             free(buf);
             return 1;
         }

@@ -595,6 +595,279 @@ static void test_bad_url(void) {
     if (t) transport_destroy(t);
 }
 
+/* Peer that accepts one connection, optionally writes a 200 with a
+ * huge Content-Length, then pauses. Reports the port, then one byte
+ * once accept has returned, so the parent can tell the client is
+ * connected. */
+static int start_stalling_peer(int huge_content_length, pid_t *child_out,
+                               int *ready_fd) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) _exit(10);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(0x7F000001);
+        addr.sin_port = 0;
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) _exit(11);
+        if (listen(srv, 1) != 0) _exit(12);
+        socklen_t alen = sizeof(addr);
+        if (getsockname(srv, (struct sockaddr *)&addr, &alen) != 0) _exit(13);
+        uint32_t port_be = (uint32_t)addr.sin_port;
+        if (write_all(pipefd[1], &port_be, sizeof(port_be)) != 0) _exit(14);
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) _exit(15);
+        char ready = 1;
+        if (write_all(pipefd[1], &ready, 1) != 0) _exit(16);
+        if (huge_content_length) {
+            const char hdr[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 1000000000\r\n"
+                "Connection: close\r\n"
+                "\r\n";
+            if (write_all(c, hdr, sizeof(hdr) - 1) != 0) _exit(17);
+        }
+        for (;;) pause();
+    }
+    close(pipefd[1]);
+    uint32_t port_be = 0;
+    if (read(pipefd[0], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+        close(pipefd[0]);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    *child_out = pid;
+    *ready_fd = pipefd[0];
+    return (int)ntohs((uint16_t)port_be);
+}
+
+static void stop_peer(pid_t peer) {
+    if (peer > 0) {
+        kill(peer, SIGKILL);
+        waitpid(peer, NULL, 0);
+    }
+}
+
+/* The send runs in a child with a 2s alarm. A peer that accepts and
+ * stays silent must make transport_send return ETIMEDOUT inside that
+ * alarm. If the budget is ignored, the child dies with SIGALRM and
+ * this process records the failure instead of hanging the suite. */
+static void test_read_is_inside_the_call_budget(void) {
+    pid_t peer = 0;
+    int ready_fd = -1;
+    int port = start_stalling_peer(0, &peer, &ready_fd);
+    CHECK(port > 0, "stalling peer started");
+    if (port <= 0) return;
+
+    pid_t kid = fork();
+    if (kid < 0) {
+        stop_peer(peer);
+        close(ready_fd);
+        CHECK(0, "fork budget child");
+        return;
+    }
+    if (kid == 0) {
+        close(ready_fd);
+        char url[64];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+        struct transport *t = transport_http_new(url);
+        if (t == NULL) _exit(3);
+        transport_http_set_call_timeout(t, 200);
+        if (transport_start(t) != 0) _exit(4);
+        const char body[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        alarm(2);
+        errno = 0;
+        int rc = transport_send(t, body, sizeof(body) - 1);
+        int err = errno;
+        alarm(0);
+        _exit(rc == -1 && err == ETIMEDOUT ? 0 : 2);
+    }
+    int st = 0;
+    waitpid(kid, &st, 0);
+    stop_peer(peer);
+    close(ready_fd);
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) {
+        CHECK(0, "a peer that accepts and stays silent hits the call budget "
+                 "(send blocked past the 2s alarm)");
+        return;
+    }
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "a peer that accepts and stays silent hits the call budget");
+}
+
+/* Same budget, after headers have arrived. A Content-Length larger
+ * than the body cap must not turn into an unbounded read. */
+static void test_body_read_is_inside_the_call_budget(void) {
+    pid_t peer = 0;
+    int ready_fd = -1;
+    int port = start_stalling_peer(1, &peer, &ready_fd);
+    CHECK(port > 0, "huge-length peer started");
+    if (port <= 0) return;
+
+    pid_t kid = fork();
+    if (kid < 0) {
+        stop_peer(peer);
+        close(ready_fd);
+        CHECK(0, "fork body-budget child");
+        return;
+    }
+    if (kid == 0) {
+        close(ready_fd);
+        char url[64];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+        struct transport *t = transport_http_new(url);
+        if (t == NULL) _exit(3);
+        transport_http_set_call_timeout(t, 200);
+        if (transport_start(t) != 0) _exit(4);
+        const char body[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        alarm(2);
+        errno = 0;
+        int rc = transport_send(t, body, sizeof(body) - 1);
+        int err = errno;
+        alarm(0);
+        _exit(rc == -1 && err == ETIMEDOUT ? 0 : 2);
+    }
+    int st = 0;
+    waitpid(kid, &st, 0);
+    stop_peer(peer);
+    close(ready_fd);
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) {
+        CHECK(0, "body read with a huge Content-Length hits the call budget "
+                 "(send blocked past the 2s alarm)");
+        return;
+    }
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "body read with a huge Content-Length hits the call budget");
+}
+
+/* SIGTERM while the wrapper is blocked in the post-connect read must
+ * make run_loop return. The call budget is far longer than the wait,
+ * so a pass is the signal path, not the timeout path. */
+static void test_sigterm_aborts_stuck_read(void) {
+    if (access("./mcpbridge", X_OK) != 0) {
+        CHECK(0, "./mcpbridge is built");
+        return;
+    }
+    pid_t peer = 0;
+    int ready_fd = -1;
+    int port = start_stalling_peer(0, &peer, &ready_fd);
+    CHECK(port > 0, "stalling peer started for SIGTERM");
+    if (port <= 0) return;
+
+    char cfg[] = "/tmp/mcpb-t47-XXXXXX";
+    int cfd = mkstemp(cfg);
+    CHECK(cfd >= 0, "config temp file");
+    if (cfd < 0) {
+        stop_peer(peer);
+        close(ready_fd);
+        return;
+    }
+    char text[256];
+    int n = snprintf(text, sizeof(text),
+        "{\n"
+        "  \"schema\": 2,\n"
+        "  \"name\": \"t47\",\n"
+        "  \"url\": \"http://127.0.0.1:%d/mcp\",\n"
+        "  \"tool_call_timeout_ms\": 60000\n"
+        "}\n", port);
+    CHECK(n > 0 && (size_t)n < sizeof(text), "config fits");
+    if (write_all(cfd, text, (size_t)n) != 0) {
+        CHECK(0, "wrote config");
+    }
+    close(cfd);
+
+    int inpipe[2];
+    if (pipe(inpipe) != 0) {
+        CHECK(0, "stdin pipe");
+        stop_peer(peer);
+        close(ready_fd);
+        unlink(cfg);
+        return;
+    }
+    pid_t wrapper = fork();
+    if (wrapper < 0) {
+        CHECK(0, "fork wrapper");
+        stop_peer(peer);
+        close(ready_fd);
+        close(inpipe[0]);
+        close(inpipe[1]);
+        unlink(cfg);
+        return;
+    }
+    if (wrapper == 0) {
+        dup2(inpipe[0], STDIN_FILENO);
+        close(inpipe[0]);
+        close(inpipe[1]);
+        close(ready_fd);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        setenv("MCPBRIDGE_SOCKET", "/tmp/mcpb-t47-no-such-daemon.sock", 1);
+        execl("./mcpbridge", "mcpbridge", "connect", cfg, (char *)NULL);
+        _exit(127);
+    }
+    close(inpipe[0]);
+    /* initialize is forwarded in STARTING. Any other method is queued
+     * and the wrapper never dials, so the peer would not accept. */
+    const char body[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+    (void)write_all(inpipe[1], body, sizeof(body) - 1);
+
+    struct pollfd ready_pfd = { .fd = ready_fd, .events = POLLIN };
+    int ready_pr = poll(&ready_pfd, 1, 2000);
+    char ready = 0;
+    ssize_t got = (ready_pr > 0) ? read(ready_fd, &ready, 1) : 0;
+    close(ready_fd);
+    ready_fd = -1;
+    CHECK(got == 1, "peer accepted the wrapper connection");
+    if (got != 1) {
+        kill(wrapper, SIGKILL);
+        waitpid(wrapper, NULL, 0);
+        stop_peer(peer);
+        close(inpipe[1]);
+        unlink(cfg);
+        return;
+    }
+    /* Let the wrapper finish writing the request and block in read. */
+    struct timespec pause = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000L };
+    nanosleep(&pause, NULL);
+
+    CHECK(kill(wrapper, SIGTERM) == 0, "SIGTERM delivered to wrapper");
+    int st = 0;
+    int exited = 0;
+    for (int i = 0; i < 40; i++) {
+        pid_t r = waitpid(wrapper, &st, WNOHANG);
+        if (r == wrapper) {
+            exited = 1;
+            break;
+        }
+        nanosleep(&pause, NULL);
+    }
+    if (!exited) {
+        kill(wrapper, SIGKILL);
+        waitpid(wrapper, &st, 0);
+    }
+    stop_peer(peer);
+    close(inpipe[1]);
+    unlink(cfg);
+    CHECK(exited, "SIGINT or SIGTERM during the stuck read leaves run_loop");
+}
+
 static void test_connection_refused(void) {
     /* Port 1 is privileged and reliably unbound on dev machines;
      * a connect attempt gets ECONNREFUSED. Under 🎯T7.1 the
@@ -631,6 +904,12 @@ int main(void) {
     test_round_trip();
     test_payload_sizes();
     test_payload_over_cap();
+    /* The payload sweep above can consume most of the process alarm.
+     * These tests bound themselves; give them a fresh watchdog. */
+    alarm(30);
+    test_read_is_inside_the_call_budget();
+    test_body_read_is_inside_the_call_budget();
+    test_sigterm_aborts_stuck_read();
 
     if (fail_count > 0) {
         fprintf(stderr, "%d transport_http_test assertion(s) failed\n",

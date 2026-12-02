@@ -40,6 +40,8 @@ if [ ! -x "$CHILD" ]; then
 fi
 
 SOCK="/tmp/mcpb-reload-$$.sock"
+CFGDIR=$(mktemp -d -t mcpbridge-reload-cfg.XXXXXX)
+export MCPBRIDGE_CONFIG_DIR="$CFGDIR"
 WRAPPER_OUT=$(mktemp -t mcpbridge-reload.XXXXXX)
 WRAPPER_ERR=$(mktemp -t mcpbridge-reload.XXXXXX)
 DAEMON_ERR=$(mktemp -t mcpbridge-reload.XXXXXX)
@@ -67,6 +69,7 @@ cleanup() {
         return
     fi
     rm -f "$WRAPPER_OUT" "$WRAPPER_ERR" "$DAEMON_ERR" "$INPUT_FIFO" "$SOCK" "$CONFIG_FILE"
+    rm -rf "$CFGDIR"
 }
 trap cleanup EXIT
 

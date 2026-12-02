@@ -36,6 +36,8 @@ for bin in "$WRAPPER" "$DAEMON" "$CHILD"; do
 done
 
 SOCK="/tmp/mcpb-inflight-$$.sock"
+CFGDIR=$(mktemp -d -t mcpbridge-inflight-cfg.XXXXXX)
+export MCPBRIDGE_CONFIG_DIR="$CFGDIR"
 WRAPPER_OUT=$(mktemp -t mcpbridge-inflight.XXXXXX)
 WRAPPER_ERR=$(mktemp -t mcpbridge-inflight.XXXXXX)
 DAEMON_ERR=$(mktemp -t mcpbridge-inflight.XXXXXX)
@@ -62,6 +64,7 @@ cleanup() {
         return
     fi
     rm -f "$WRAPPER_OUT" "$WRAPPER_ERR" "$DAEMON_ERR" "$INPUT_FIFO" "$SOCK" "$CONFIG_FILE"
+    rm -rf "$CFGDIR"
 }
 trap cleanup EXIT
 

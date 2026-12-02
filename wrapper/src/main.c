@@ -98,11 +98,9 @@ static const char agent_help_text[] =
 
 /* ---------- Signal handling ---------- */
 
-static volatile sig_atomic_t shutdown_requested = 0;
-
 static void handle_shutdown_signal(int sig) {
     (void)sig;
-    shutdown_requested = 1;
+    mcpbridge_request_shutdown();
 }
 
 static void install_signal_handlers(void) {
@@ -262,6 +260,14 @@ static int sink_send_child(void *ctx, const void *bytes, size_t n) {
         log_info("send_child: upstream session stale; "
                  "triggering self-reload");
         return DISPATCH_SEND_STALE;
+    }
+    if (errno == EINTR && mcpbridge_shutdown_requested()) {
+        /* read_some returns EINTR only when a shutdown signal
+         * arrived during the upstream read. Leave the loop; do not
+         * treat it as a broken transport. */
+        log_info("send_child: shutdown during upstream read");
+        c->exit_requested = 1;
+        return DISPATCH_SEND_FATAL;
     }
     if (errno == ETIMEDOUT) {
         /* The upstream stayed unreachable for the entire per-call
@@ -589,7 +595,7 @@ static int run_loop(struct loop_ctx *ctx) {
     int rc = 0;
 
     for (;;) {
-        if (shutdown_requested) {
+        if (mcpbridge_shutdown_requested()) {
             log_info("shutdown requested");
             break;
         }

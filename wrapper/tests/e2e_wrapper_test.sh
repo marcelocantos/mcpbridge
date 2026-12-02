@@ -54,7 +54,8 @@ LIST='{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
     printf '%s\n' "$INITED"
     printf '%s\n' "$LIST"
     sleep 1.0
-} | "$BIN" connect "$CFG" >"$OUT" 2>"$ERR" || {
+} | MCPBRIDGE_SOCKET="/tmp/mcpb-e2e-wrapper-$$.sock" \
+    "$BIN" connect "$CFG" >"$OUT" 2>"$ERR" || {
     echo "e2e: wrapper exited non-zero" >&2
     cat "$ERR" >&2
     exit 1

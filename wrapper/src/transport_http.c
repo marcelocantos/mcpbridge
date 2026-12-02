@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -155,16 +156,20 @@ static long long http_monotonic_ms(void) {
     return (long long)ts.tv_sec * 1000LL + (long long)ts.tv_nsec / 1000000LL;
 }
 
-/* Sleep for `ms` milliseconds, EINTR-safe. Used between connect
- * retries — short enough that the wrapper still responds promptly to
- * shutdown signals (the longest backoff step is 5s). */
-static void http_sleep_ms(int ms) {
+/* Sleep for `ms` milliseconds. A shutdown signal aborts the sleep
+ * (returns -1, errno EINTR). Any other EINTR restarts the remainder. */
+static int http_sleep_ms(int ms) {
     struct timespec req, rem;
     req.tv_sec  = ms / 1000;
     req.tv_nsec = (long)(ms % 1000) * 1000000L;
     while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        if (mcpbridge_shutdown_requested()) {
+            errno = EINTR;
+            return -1;
+        }
         req = rem;
     }
+    return 0;
 }
 
 /* Connect a blocking TCP socket to host:port. Returns a connected
@@ -230,6 +235,10 @@ static int write_all_fd(int fd, const void *buf, size_t n) {
             continue;
         }
         if (w == -1 && errno == EINTR) {
+            if (mcpbridge_shutdown_requested()) {
+                errno = EINTR;
+                return -1;
+            }
             continue;
         }
         return -1;
@@ -237,14 +246,69 @@ static int write_all_fd(int fd, const void *buf, size_t n) {
     return 0;
 }
 
-/* Read up to n bytes, blocking. Returns bytes read (>0), 0 on EOF,
- * -1 on error. Retries on EINTR. */
-static ssize_t read_some(int fd, void *buf, size_t n) {
-    ssize_t r;
-    do {
-        r = read(fd, buf, n);
-    } while (r == -1 && errno == EINTR);
-    return r;
+/* Milliseconds to block in poll, or -1 when the call has no deadline.
+ * 0 means the deadline has already passed. Slices longer than 60s are
+ * capped so a changed clock is noticed; shutdown still wakes poll
+ * via EINTR. */
+static int poll_remaining_ms(long long deadline_ms) {
+    if (deadline_ms <= 0) {
+        return -1;
+    }
+    long long remain = deadline_ms - http_monotonic_ms();
+    if (remain <= 0) {
+        return 0;
+    }
+    if (remain > 60000) {
+        return 60000;
+    }
+    return (int)remain;
+}
+
+/* Read up to n bytes. Returns bytes read (>0), 0 on EOF, -1 on error.
+ * deadline_ms is the absolute monotonic deadline from the call budget
+ * (0 = no budget). EINTR is retried unless shutdown was requested, in
+ * which case it is returned as EINTR so the event loop can exit.
+ * A budget expiry is ETIMEDOUT. */
+static ssize_t read_some(int fd, void *buf, size_t n, long long deadline_ms) {
+    for (;;) {
+        if (mcpbridge_shutdown_requested()) {
+            errno = EINTR;
+            return -1;
+        }
+        int timeout = poll_remaining_ms(deadline_ms);
+        if (timeout == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, timeout);
+        if (pr == 0) {
+            if (deadline_ms > 0 && http_monotonic_ms() >= deadline_ms) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (mcpbridge_shutdown_requested()) {
+                    errno = EINTR;
+                    return -1;
+                }
+                continue;
+            }
+            return -1;
+        }
+        ssize_t r = read(fd, buf, n);
+        if (r == -1 && errno == EINTR) {
+            if (mcpbridge_shutdown_requested()) {
+                errno = EINTR;
+                return -1;
+            }
+            continue;
+        }
+        return r;
+    }
 }
 
 /* =============================================================
@@ -295,7 +359,8 @@ static char *trim(char *s) {
  * past the terminator (0..n), and they're at buf[consumed..buf_len). */
 static int read_until_headers_done(int fd, char *buf, size_t buf_cap,
                                    size_t *buf_len_out,
-                                   size_t *header_end_out) {
+                                   size_t *header_end_out,
+                                   long long deadline_ms) {
     size_t have = 0;
     for (;;) {
         if (have >= buf_cap) {
@@ -303,14 +368,16 @@ static int read_until_headers_done(int fd, char *buf, size_t buf_cap,
             errno = EMSGSIZE;
             return -1;
         }
-        ssize_t r = read_some(fd, buf + have, buf_cap - have);
+        ssize_t r = read_some(fd, buf + have, buf_cap - have, deadline_ms);
         if (r == 0) {
             log_error("http: unexpected EOF before end of headers");
             errno = ECONNABORTED;
             return -1;
         }
         if (r < 0) {
-            log_error("http: read headers: %s", strerror(errno));
+            int saved = errno;
+            log_error("http: read headers: %s", strerror(saved));
+            errno = saved;
             return -1;
         }
         have += (size_t)r;
@@ -795,7 +862,8 @@ static void body_accept(void *vctx, const char *bytes, size_t n) {
 static int read_response_body(int fd,
                               const struct http_response *resp,
                               const char *initial, size_t initial_len,
-                              struct body_ctx *b) {
+                              struct body_ctx *b,
+                              long long deadline_ms) {
     if (resp->is_chunked) {
         struct chunk_dec dec;
         chunk_dec_init(&dec);
@@ -807,14 +875,16 @@ static int read_response_body(int fd,
         }
         char buf[8192];
         for (;;) {
-            ssize_t r = read_some(fd, buf, sizeof(buf));
+            ssize_t r = read_some(fd, buf, sizeof(buf), deadline_ms);
             if (r == 0) {
                 log_error("http: unexpected EOF mid-chunk");
                 errno = ECONNABORTED;
                 return -1;
             }
             if (r < 0) {
-                log_error("http: body read: %s", strerror(errno));
+                int saved = errno;
+                log_error("http: body read: %s", strerror(saved));
+                errno = saved;
                 return -1;
             }
             int done = chunk_dec_feed(&dec, buf, (size_t)r,
@@ -836,14 +906,16 @@ static int read_response_body(int fd,
         while (need > 0) {
             size_t want = (size_t)(need < (long)sizeof(buf)
                                   ? need : (long)sizeof(buf));
-            ssize_t r = read_some(fd, buf, want);
+            ssize_t r = read_some(fd, buf, want, deadline_ms);
             if (r == 0) {
                 log_error("http: unexpected EOF (body short by %ld)", need);
                 errno = ECONNABORTED;
                 return -1;
             }
             if (r < 0) {
-                log_error("http: body read: %s", strerror(errno));
+                int saved = errno;
+                log_error("http: body read: %s", strerror(saved));
+                errno = saved;
                 return -1;
             }
             body_accept(b, buf, (size_t)r);
@@ -862,10 +934,12 @@ static int read_response_body(int fd,
     }
     char buf[8192];
     for (;;) {
-        ssize_t r = read_some(fd, buf, sizeof(buf));
+        ssize_t r = read_some(fd, buf, sizeof(buf), deadline_ms);
         if (r == 0) return 0;
         if (r < 0) {
-            log_error("http: body read: %s", strerror(errno));
+            int saved = errno;
+            log_error("http: body read: %s", strerror(saved));
+            errno = saved;
             return -1;
         }
         body_accept(b, buf, (size_t)r);
@@ -935,7 +1009,9 @@ static int tcp_connect_with_backoff(const char *host, int port,
         }
         log_debug("http: connect %s:%d failed (%s), retrying in %d ms",
                   host, port, strerror(last_errno), step_ms);
-        http_sleep_ms(step_ms);
+        if (http_sleep_ms(step_ms) != 0) {
+            return -1;
+        }
     }
 }
 
@@ -996,7 +1072,7 @@ static int http_post_once(struct http_self *h,
     size_t buf_len       = 0;
     size_t header_end    = 0;
     if (read_until_headers_done(fd, hdr_buf, sizeof(hdr_buf),
-                                &buf_len, &header_end) != 0) {
+                                &buf_len, &header_end, deadline_ms) != 0) {
         close(fd);
         return -1;
     }
@@ -1054,7 +1130,8 @@ static int http_post_once(struct http_self *h,
     const char *initial     = hdr_buf + header_end;
     size_t      initial_len = buf_len - header_end;
 
-    int rc = read_response_body(fd, &resp, initial, initial_len, &body);
+    int rc = read_response_body(fd, &resp, initial, initial_len, &body,
+                                deadline_ms);
     close(fd);
 
     /* An over-cap body is a failed request, never a truncated one.

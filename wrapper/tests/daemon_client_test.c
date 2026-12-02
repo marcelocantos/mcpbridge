@@ -18,13 +18,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 static int fail_count = 0;
+static const char *self_path;
 
 #define CHECK(cond, msg)                                                   \
     do {                                                                   \
@@ -78,6 +81,7 @@ static const char *find_daemon_binary(void) {
 struct child_daemon {
     pid_t pid;
     char  sock_path[128];
+    char  config_dir[128];
 };
 
 static int start_daemon(struct child_daemon *cd) {
@@ -90,6 +94,12 @@ static int start_daemon(struct child_daemon *cd) {
     snprintf(cd->sock_path, sizeof(cd->sock_path),
              "/tmp/mcpb-dctest-%d.sock", (int)getpid());
     unlink(cd->sock_path);
+    /* Empty dir so the daemon does not scan ~/.config/mcpbridge. */
+    snprintf(cd->config_dir, sizeof(cd->config_dir),
+             "/tmp/mcpb-dctest-cfg-%d", (int)getpid());
+    if (mkdir(cd->config_dir, 0700) != 0 && errno != EEXIST) {
+        return -1;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -98,6 +108,7 @@ static int start_daemon(struct child_daemon *cd) {
     if (pid == 0) {
         /* Child: run the daemon. */
         setenv("MCPBRIDGE_SOCKET", cd->sock_path, 1);
+        setenv("MCPBRIDGE_CONFIG_DIR", cd->config_dir, 1);
         char *argv[] = { (char *)bin, (char *)"-v", NULL };
         execv(bin, argv);
         _exit(127);
@@ -120,6 +131,9 @@ static void stop_daemon(struct child_daemon *cd) {
         waitpid(cd->pid, &status, 0);
     }
     unlink(cd->sock_path);
+    if (cd->config_dir[0] != '\0') {
+        rmdir(cd->config_dir);
+    }
 }
 
 static void test_handshake(void) {
@@ -177,6 +191,64 @@ static void test_handshake(void) {
     stop_daemon(&cd);
 }
 
+/* The daemon socket must be close-on-exec before any stdio fork.
+ * The child execs a probe that fcntl's the same descriptor number.
+ * On this macOS, `test -e /dev/fd/N` exits non-zero for a unix
+ * socket even when the descriptor is still open, so it does not
+ * tell inheritance from close-on-exec. */
+static void test_daemon_socket_is_cloexec(void) {
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/mcpb-cloexec-%d.sock", (int)getpid());
+    unlink(path);
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "listen socket");
+    if (lfd < 0) return;
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0
+        || listen(lfd, 1) != 0) {
+        CHECK(0, "bound a temp unix socket");
+        close(lfd);
+        unlink(path);
+        return;
+    }
+
+    struct daemon_client *dc = daemon_client_new(path);
+    CHECK(dc != NULL, "daemon_client_new against temp socket");
+    if (dc == NULL) {
+        close(lfd);
+        unlink(path);
+        return;
+    }
+    int fd = daemon_client_fd(dc);
+    int flags = fcntl(fd, F_GETFD);
+    CHECK(flags != -1 && (flags & FD_CLOEXEC),
+          "daemon socket is close-on-exec before any stdio fork");
+
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork cloexec child");
+    if (pid == 0) {
+        /* Exit 0 if the descriptor survived exec, 1 if it did not.
+         * Must exec: close-on-exec is not applied by fork. */
+        char num[16];
+        snprintf(num, sizeof(num), "%d", fd);
+        execl(self_path, self_path, "--probe-fd", num, (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) {
+        int st = 0;
+        waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) != 0,
+              "child must not see the daemon socket");
+    }
+
+    daemon_client_free(dc);
+    close(lfd);
+    unlink(path);
+}
+
 static void test_connect_failure(void) {
     /* Connecting to a socket path that doesn't exist returns NULL
      * and sets errno. */
@@ -188,9 +260,16 @@ static void test_connect_failure(void) {
      * depending on platform. */
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--probe-fd") == 0) {
+        int fd = atoi(argv[2]);
+        int r = fcntl(fd, F_GETFD);
+        return r == -1 ? 1 : 0;
+    }
+    self_path = argv[0];
     install_watchdog(15);
 
+    test_daemon_socket_is_cloexec();
     test_connect_failure();
     test_handshake();
 
