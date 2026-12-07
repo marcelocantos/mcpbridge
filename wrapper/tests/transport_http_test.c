@@ -19,6 +19,7 @@
  *
  * A 5s watchdog via SIGALRM aborts the process on hang. */
 
+#include "../src/log.h"
 #include "../src/transport.h"
 #include "../src/transport_http.h"
 
@@ -752,6 +753,59 @@ static void test_body_read_is_inside_the_call_budget(void) {
           "body read with a huge Content-Length hits the call budget");
 }
 
+/* A body larger than the loopback socket buffer. The peer never
+ * reads, so write blocks once the buffer fills. 1 MiB is past the
+ * 128 KiB default send space even if the kernel doubles it. */
+enum { k_blocking_body = 1024 * 1024 };
+
+/* The send runs in a child with a 2s alarm. A write that ignores the
+ * call budget dies with SIGALRM. A write that honours it returns
+ * ETIMEDOUT inside the alarm. */
+static void test_write_is_inside_the_call_budget(void) {
+    pid_t peer = 0;
+    int ready_fd = -1;
+    int port = start_stalling_peer(0, &peer, &ready_fd);
+    CHECK(port > 0, "write-stall peer started");
+    if (port <= 0) return;
+
+    pid_t kid = fork();
+    if (kid < 0) {
+        stop_peer(peer);
+        close(ready_fd);
+        CHECK(0, "fork write-budget child");
+        return;
+    }
+    if (kid == 0) {
+        close(ready_fd);
+        char url[64];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+        struct transport *t = transport_http_new(url);
+        if (t == NULL) _exit(3);
+        transport_http_set_call_timeout(t, 200);
+        if (transport_start(t) != 0) _exit(4);
+        char *body = malloc(k_blocking_body);
+        if (body == NULL) _exit(5);
+        memset(body, 'x', k_blocking_body);
+        alarm(2);
+        errno = 0;
+        int rc = transport_send(t, body, k_blocking_body);
+        int err = errno;
+        alarm(0);
+        _exit(rc == -1 && err == ETIMEDOUT ? 0 : 2);
+    }
+    int st = 0;
+    waitpid(kid, &st, 0);
+    stop_peer(peer);
+    close(ready_fd);
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM) {
+        CHECK(0, "a write the peer never reads hits the call budget "
+                 "(send blocked past the 2s alarm)");
+        return;
+    }
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "a write the peer never reads hits the call budget");
+}
+
 /* SIGTERM while the wrapper is blocked in the post-connect read must
  * make run_loop return. The call budget is far longer than the wait,
  * so a pass is the signal path, not the timeout path. */
@@ -868,6 +922,667 @@ static void test_sigterm_aborts_stuck_read(void) {
     CHECK(exited, "SIGINT or SIGTERM during the stuck read leaves run_loop");
 }
 
+/* SIGTERM while the POST body is still in write_all_fd. The timeout
+ * is a minute, so leaving the loop is the signal, not the budget. */
+static void test_sigterm_aborts_stuck_write(void) {
+    if (access("./mcpbridge", X_OK) != 0) {
+        CHECK(0, "./mcpbridge is built");
+        return;
+    }
+    pid_t peer = 0;
+    int ready_fd = -1;
+    int port = start_stalling_peer(0, &peer, &ready_fd);
+    CHECK(port > 0, "write-stall peer started for SIGTERM");
+    if (port <= 0) return;
+
+    char cfg[] = "/tmp/mcpb-t57-XXXXXX";
+    int cfd = mkstemp(cfg);
+    CHECK(cfd >= 0, "config temp file");
+    if (cfd < 0) {
+        stop_peer(peer);
+        close(ready_fd);
+        return;
+    }
+    char text[256];
+    int n = snprintf(text, sizeof(text),
+        "{\n"
+        "  \"schema\": 2,\n"
+        "  \"name\": \"t57\",\n"
+        "  \"url\": \"http://127.0.0.1:%d/mcp\",\n"
+        "  \"tool_call_timeout_ms\": 60000\n"
+        "}\n", port);
+    CHECK(n > 0 && (size_t)n < sizeof(text), "config fits");
+    if (write_all(cfd, text, (size_t)n) != 0) {
+        CHECK(0, "wrote config");
+    }
+    close(cfd);
+
+    int inpipe[2];
+    if (pipe(inpipe) != 0) {
+        CHECK(0, "stdin pipe");
+        stop_peer(peer);
+        close(ready_fd);
+        unlink(cfg);
+        return;
+    }
+    pid_t wrapper = fork();
+    if (wrapper < 0) {
+        CHECK(0, "fork wrapper");
+        stop_peer(peer);
+        close(ready_fd);
+        close(inpipe[0]);
+        close(inpipe[1]);
+        unlink(cfg);
+        return;
+    }
+    if (wrapper == 0) {
+        dup2(inpipe[0], STDIN_FILENO);
+        close(inpipe[0]);
+        close(inpipe[1]);
+        close(ready_fd);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        setenv("MCPBRIDGE_SOCKET", "/tmp/mcpb-t57-no-such-daemon.sock", 1);
+        execl("./mcpbridge", "mcpbridge", "connect", cfg, (char *)NULL);
+        _exit(127);
+    }
+    close(inpipe[0]);
+
+    const char prefix[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"pad\":\"";
+    const char suffix[] = "\"}}\n";
+    size_t blen = sizeof(prefix) - 1 + (size_t)k_blocking_body + sizeof(suffix) - 1;
+    char *body = malloc(blen);
+    CHECK(body != NULL, "blocking body allocated");
+    if (body == NULL) {
+        kill(wrapper, SIGKILL);
+        waitpid(wrapper, NULL, 0);
+        stop_peer(peer);
+        close(ready_fd);
+        close(inpipe[1]);
+        unlink(cfg);
+        return;
+    }
+    memcpy(body, prefix, sizeof(prefix) - 1);
+    memset(body + sizeof(prefix) - 1, 'a', (size_t)k_blocking_body);
+    memcpy(body + sizeof(prefix) - 1 + (size_t)k_blocking_body,
+           suffix, sizeof(suffix) - 1);
+    int wrote = write_all(inpipe[1], body, blen);
+    free(body);
+    CHECK(wrote == 0, "wrote the blocking initialize");
+
+    struct pollfd ready_pfd = { .fd = ready_fd, .events = POLLIN };
+    int ready_pr = poll(&ready_pfd, 1, 2000);
+    char ready = 0;
+    ssize_t got = (ready_pr > 0) ? read(ready_fd, &ready, 1) : 0;
+    close(ready_fd);
+    ready_fd = -1;
+    CHECK(got == 1, "peer accepted the wrapper connection");
+    if (got != 1 || wrote != 0) {
+        kill(wrapper, SIGKILL);
+        waitpid(wrapper, NULL, 0);
+        stop_peer(peer);
+        close(inpipe[1]);
+        unlink(cfg);
+        return;
+    }
+
+    CHECK(kill(wrapper, SIGTERM) == 0, "SIGTERM delivered during the write");
+    int st = 0;
+    int exited = 0;
+    struct timespec pause = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000L };
+    for (int i = 0; i < 40; i++) {
+        pid_t r = waitpid(wrapper, &st, WNOHANG);
+        if (r == wrapper) {
+            exited = 1;
+            break;
+        }
+        nanosleep(&pause, NULL);
+    }
+    if (!exited) {
+        kill(wrapper, SIGKILL);
+        waitpid(wrapper, &st, 0);
+    }
+    stop_peer(peer);
+    close(inpipe[1]);
+    unlink(cfg);
+    CHECK(exited, "SIGINT or SIGTERM during the stuck write leaves run_loop");
+}
+
+/* One POST, then HTTP/1.1 202 with an empty body. */
+static int start_202_empty(void) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) {
+            _exit(10);
+        }
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(0x7F000001);
+        addr.sin_port = 0;
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            _exit(11);
+        }
+        if (listen(srv, 1) != 0) {
+            _exit(12);
+        }
+        socklen_t alen = sizeof(addr);
+        if (getsockname(srv, (struct sockaddr *)&addr, &alen) != 0) {
+            _exit(13);
+        }
+        uint32_t port_be = (uint32_t)addr.sin_port;
+        if (write(pipefd[1], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+            _exit(14);
+        }
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) {
+            _exit(15);
+        }
+        char buf[4096];
+        (void)read(c, buf, sizeof(buf));
+        const char resp[] =
+            "HTTP/1.1 202 Accepted\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+        (void)write(c, resp, sizeof(resp) - 1);
+        close(c);
+        close(srv);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    uint32_t port_be = 0;
+    if (read(pipefd[0], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+        close(pipefd[0]);
+        return -1;
+    }
+    close(pipefd[0]);
+    return (int)ntohs((uint16_t)port_be);
+}
+
+static void count_msg(void *vctx, const char *line, size_t len) {
+    (void)line;
+    (void)len;
+    int *n = vctx;
+    (*n)++;
+}
+
+/* 🎯T50. A 202 with no JSON-RPC body is not a completed tool call. */
+static void test_empty_202_fails_the_request(void) {
+    int port = start_202_empty();
+    CHECK(port > 0, "202 peer started");
+    if (port <= 0) {
+        return;
+    }
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+    struct transport *t = transport_http_new(url);
+    CHECK(t != NULL, "transport created");
+    transport_http_set_call_timeout(t, 1000);
+    CHECK(transport_start(t) == 0, "start");
+    const char body[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"}\n";
+    errno = 0;
+    int rc = transport_send(t, body, sizeof(body) - 1);
+    int err = errno;
+    CHECK(rc == -1 && err == EPROTO,
+          "202 with an empty body is not a completed tool call");
+    int n = 0;
+    transport_pump(t, count_msg, &n);
+    CHECK(n == 0, "no JSON-RPC result was delivered");
+    transport_destroy(t);
+}
+
+/* Speak one fixed HTTP response, then exit. */
+static int start_fixed_response(const char *resp) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) {
+            _exit(10);
+        }
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            _exit(11);
+        }
+        if (listen(srv, 1) != 0) {
+            _exit(12);
+        }
+        socklen_t alen = sizeof(addr);
+        if (getsockname(srv, (struct sockaddr *)&addr, &alen) != 0) {
+            _exit(13);
+        }
+        uint32_t port_be = (uint32_t)addr.sin_port;
+        if (write(pipefd[1], &port_be, sizeof(port_be))
+                != (ssize_t)sizeof(port_be)) {
+            _exit(14);
+        }
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) {
+            _exit(15);
+        }
+        char buf[4096];
+        (void)read(c, buf, sizeof(buf));
+        (void)write(c, resp, strlen(resp));
+        close(c);
+        close(srv);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    uint32_t port_be = 0;
+    if (read(pipefd[0], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+        close(pipefd[0]);
+        return -1;
+    }
+    close(pipefd[0]);
+    return (int)ntohs((uint16_t)port_be);
+}
+
+struct one_msg {
+    char   buf[1024];
+    size_t len;
+    int    count;
+};
+
+static void capture_one(void *vctx, const char *line, size_t len) {
+    struct one_msg *m = vctx;
+    m->count++;
+    if (m->count > 1) {
+        return;
+    }
+    size_t take = len < sizeof(m->buf) ? len : sizeof(m->buf);
+    memcpy(m->buf, line, take);
+    m->len = take;
+}
+
+/* 🎯T53. One data line closed by EOF, with no blank line, is still
+ * one MCP message. A blank-line-terminated event is delivered once. */
+static void test_sse_event_flushed_at_eof(void) {
+    const char *bodies[] = {
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Content-Length: 42\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n",
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Content-Length: 43\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n\n",
+    };
+    /* Content-Length must match the body. Compute it instead of
+     * trusting the literals above if they drift. */
+    for (int i = 0; i < 2; i++) {
+        const char *hdr_end = strstr(bodies[i], "\r\n\r\n");
+        CHECK(hdr_end != NULL, "response has a header end");
+        if (hdr_end == NULL) {
+            return;
+        }
+        const char *body = hdr_end + 4;
+        char resp[512];
+        int n = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%s",
+            strlen(body), body);
+        CHECK(n > 0 && (size_t)n < sizeof(resp), "response fits");
+        int port = start_fixed_response(resp);
+        CHECK(port > 0, "sse peer started");
+        if (port <= 0) {
+            return;
+        }
+        char url[64];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+        struct transport *t = transport_http_new(url);
+        transport_http_set_call_timeout(t, 1000);
+        CHECK(transport_start(t) == 0, "start");
+        const char ping[] =
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n";
+        int rc = transport_send(t, ping, sizeof(ping) - 1);
+        CHECK(rc == 0, "send succeeded");
+        struct one_msg got = {0};
+        transport_pump(t, capture_one, &got);
+        CHECK(got.count == 1, "event delivered once");
+        CHECK(got.len >= 10 && memcmp(got.buf, "{\"jsonrpc\"", 10) == 0,
+              "delivered bytes are the data payload");
+        CHECK(memchr(got.buf, '3', got.len) != NULL,
+              "a data line closed by EOF is still one MCP message");
+        transport_destroy(t);
+        (void)bodies;
+    }
+}
+
+/* True when hdr[0, hdr_end) has an MCP-Session-Id whose value is
+ * exactly `want`, ending at the header's CRLF. */
+static int session_header_is(const char *hdr, size_t hdr_end, const char *want) {
+    const char key[] = "MCP-Session-Id:";
+    size_t key_len = sizeof(key) - 1;
+    size_t want_len = strlen(want);
+    for (size_t i = 0; i + key_len <= hdr_end; i++) {
+        if (memcmp(hdr + i, key, key_len) != 0) {
+            continue;
+        }
+        size_t v = i + key_len;
+        while (v < hdr_end && (hdr[v] == ' ' || hdr[v] == '\t')) {
+            v++;
+        }
+        if (v + want_len > hdr_end) {
+            return 0;
+        }
+        if (memcmp(hdr + v, want, want_len) != 0) {
+            return 0;
+        }
+        size_t end = v + want_len;
+        return end == hdr_end || hdr[end] == '\r' || hdr[end] == '\n';
+    }
+    return 0;
+}
+
+static int read_req_headers(int fd, char *buf, size_t cap, size_t *hdr_end) {
+    size_t have = 0;
+    while (have + 1 < cap) {
+        ssize_t r = read(fd, buf + have, cap - 1 - have);
+        if (r <= 0) {
+            return -1;
+        }
+        have += (size_t)r;
+        buf[have] = '\0';
+        char *p = strstr(buf, "\r\n\r\n");
+        if (p != NULL) {
+            *hdr_end = (size_t)(p - buf);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Two requests. The first response carries `sid`. The second request
+ * is checked against that exact id; the match byte is written to
+ * report_fd (1 or 0) before the response. */
+static int start_session_peer(const char *sid, int *match_fd, pid_t *child) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) {
+            _exit(10);
+        }
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            _exit(11);
+        }
+        if (listen(srv, 2) != 0) {
+            _exit(12);
+        }
+        socklen_t alen = sizeof(addr);
+        if (getsockname(srv, (struct sockaddr *)&addr, &alen) != 0) {
+            _exit(13);
+        }
+        uint32_t port_be = (uint32_t)addr.sin_port;
+        if (write(pipefd[1], &port_be, sizeof(port_be))
+                != (ssize_t)sizeof(port_be)) {
+            _exit(14);
+        }
+        for (int req = 0; req < 2; req++) {
+            int c = accept(srv, NULL, NULL);
+            if (c < 0) {
+                _exit(15);
+            }
+            char buf[8192];
+            size_t hdr_end = 0;
+            if (read_req_headers(c, buf, sizeof(buf), &hdr_end) != 0) {
+                _exit(16);
+            }
+            if (req == 0) {
+                const char *json =
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+                char resp[1024];
+                int n = snprintf(resp, sizeof(resp),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    "MCP-Session-Id: %s\r\n"
+                    "Content-Length: %zu\r\n"
+                    "Connection: close\r\n"
+                    "\r\n"
+                    "%s",
+                    sid, strlen(json), json);
+                if (n <= 0 || (size_t)n >= sizeof(resp)) {
+                    _exit(17);
+                }
+                if (write(c, resp, (size_t)n) != n) {
+                    _exit(18);
+                }
+            } else {
+                char match = session_header_is(buf, hdr_end, sid) ? 1 : 0;
+                if (write(pipefd[1], &match, 1) != 1) {
+                    _exit(19);
+                }
+                if (match) {
+                    const char *json =
+                        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}";
+                    char resp[512];
+                    int n = snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n"
+                        "\r\n"
+                        "%s",
+                        strlen(json), json);
+                    (void)write(c, resp, (size_t)n);
+                } else {
+                    const char err[] =
+                        "HTTP/1.1 400 Bad Request\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n"
+                        "\r\n";
+                    (void)write(c, err, sizeof(err) - 1);
+                }
+            }
+            close(c);
+        }
+        close(srv);
+        close(pipefd[1]);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    *child = pid;
+    *match_fd = pipefd[0];
+    uint32_t port_be = 0;
+    if (read(pipefd[0], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+        close(pipefd[0]);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    return (int)ntohs((uint16_t)port_be);
+}
+
+static void check_session_roundtrip(const char *sid, const char *label) {
+    int match_fd = -1;
+    pid_t child = -1;
+    int port = start_session_peer(sid, &match_fd, &child);
+    CHECK(port > 0, label);
+    if (port <= 0) {
+        return;
+    }
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+    struct transport *t = transport_http_new(url);
+    transport_http_set_call_timeout(t, 1000);
+    CHECK(transport_start(t) == 0, "start");
+    const char init[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
+    int rc = transport_send(t, init, sizeof(init) - 1);
+    CHECK(rc == 0, "initialize send");
+    struct one_msg got = {0};
+    transport_pump(t, capture_one, &got);
+    const char call[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"}\n";
+    errno = 0;
+    rc = transport_send(t, call, sizeof(call) - 1);
+    int err = errno;
+    CHECK(rc == 0 && err != ESTALE, label);
+    got = (struct one_msg){0};
+    transport_pump(t, capture_one, &got);
+    CHECK(got.count == 1 && memchr(got.buf, '2', got.len) != NULL,
+          "tools/call result is the server's reply");
+    char match = 0;
+    ssize_t nr = read(match_fd, &match, 1);
+    CHECK(nr == 1 && match == 1, "next POST sends the session id whole");
+    transport_destroy(t);
+    close(match_fd);
+    int st = 0;
+    waitpid(child, &st, 0);
+}
+
+/* 🎯T55. A 200-byte MCP-Session-Id is sent whole on the next POST.
+ * A 36-byte id is unchanged. A prefix is not treated as the id:
+ * the peer 400s it, which would otherwise become ESTALE. */
+static void test_long_session_id_is_not_truncated(void) {
+    char long_id[201];
+    memset(long_id, 'a', 200);
+    long_id[200] = '\0';
+    check_session_roundtrip(long_id, "200-byte session id is sent whole");
+
+    char short_id[37];
+    memset(short_id, 'b', 36);
+    short_id[36] = '\0';
+    check_session_roundtrip(short_id, "36-byte session id is unchanged");
+}
+
+/* The session id is the only credential the upstream issues. Debug
+ * logging goes to stderr, which agents and launchd redirect to files,
+ * so the id must not be written there. The run is at debug level with
+ * stderr in a temp file; the capture line proves the log was read. */
+static void test_session_id_is_not_logged(void) {
+    const char sid[] = "FAKE-SESSION-0123456789-not-a-real-credential";
+    char path[] = "/tmp/mcpb-sidlog-XXXXXX";
+    int log_fd = mkstemp(path);
+    CHECK(log_fd >= 0, "log temp file");
+    if (log_fd < 0) return;
+
+    fflush(stderr);
+    int saved_err = dup(STDERR_FILENO);
+    dup2(log_fd, STDERR_FILENO);
+    log_set_level(LOG_DEBUG);
+    check_session_roundtrip(sid, "session id round trip at debug level");
+    fflush(stderr);
+    log_set_level(LOG_INFO);
+    dup2(saved_err, STDERR_FILENO);
+    close(saved_err);
+
+    enum { k_log_cap = 64 * 1024 };
+    char *text = calloc(1, k_log_cap);
+    ssize_t got = (text != NULL) ? pread(log_fd, text, k_log_cap - 1, 0) : -1;
+    close(log_fd);
+    unlink(path);
+    CHECK(got > 0, "debug log was captured");
+    if (got > 0) {
+        text[got] = '\0';
+        CHECK(strstr(text, "session id captured") != NULL,
+              "the capture is logged at debug level");
+        CHECK(strstr(text, sid) == NULL,
+              "the session id itself is not in the log");
+    }
+    free(text);
+}
+
+/* The MCP transport spec limits a session id to visible ASCII
+ * (0x21 to 0x7E). The id is copied into every later request header,
+ * so a bare LF inside it would let the upstream add request header
+ * lines. Such a response fails with EPROTO and nothing is stored:
+ * the next POST carries no session id, and its 400 is not ESTALE. */
+static void test_session_id_outside_visible_ascii_is_rejected(void) {
+    const char sid[] = "fake-sid\nX-Injected: 1";
+    int match_fd = -1;
+    pid_t child = -1;
+    int port = start_session_peer(sid, &match_fd, &child);
+    CHECK(port > 0, "session peer started with a bare LF in the id");
+    if (port <= 0) return;
+
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+    struct transport *t = transport_http_new(url);
+    transport_http_set_call_timeout(t, 1000);
+    CHECK(transport_start(t) == 0, "start");
+    const char init[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
+    errno = 0;
+    int rc = transport_send(t, init, sizeof(init) - 1);
+    int err = errno;
+    CHECK(rc == -1 && err == EPROTO,
+          "a response whose session id has a bare LF fails with EPROTO");
+    struct one_msg got = {0};
+    transport_pump(t, capture_one, &got);
+    CHECK(got.count == 0, "the failed response delivers no message");
+
+    const char call[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"}\n";
+    errno = 0;
+    rc = transport_send(t, call, sizeof(call) - 1);
+    err = errno;
+    char match = 1;
+    ssize_t nr = read(match_fd, &match, 1);
+    CHECK(nr == 1 && match == 0,
+          "the next POST does not carry the injected session id");
+    CHECK(rc == -1 && err != ESTALE,
+          "no session id was stored, so the 400 is not a stale session");
+    transport_destroy(t);
+    close(match_fd);
+    int st = 0;
+    waitpid(child, &st, 0);
+}
+
 static void test_connection_refused(void) {
     /* Port 1 is privileged and reliably unbound on dev machines;
      * a connect attempt gets ECONNREFUSED. Under 🎯T7.1 the
@@ -900,6 +1615,11 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
     test_bad_url();
+    test_empty_202_fails_the_request();
+    test_sse_event_flushed_at_eof();
+    test_long_session_id_is_not_truncated();
+    test_session_id_is_not_logged();
+    test_session_id_outside_visible_ascii_is_rejected();
     test_connection_refused();
     test_round_trip();
     test_payload_sizes();
@@ -909,7 +1629,9 @@ int main(void) {
     alarm(30);
     test_read_is_inside_the_call_budget();
     test_body_read_is_inside_the_call_budget();
+    test_write_is_inside_the_call_budget();
     test_sigterm_aborts_stuck_read();
+    test_sigterm_aborts_stuck_write();
 
     if (fail_count > 0) {
         fprintf(stderr, "%d transport_http_test assertion(s) failed\n",

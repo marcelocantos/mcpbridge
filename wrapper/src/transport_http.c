@@ -216,18 +216,72 @@ static int tcp_connect(const char *host, int port) {
 }
 
 /* =============================================================
- * Blocking full-read / full-write helpers
+ * Full-read / full-write helpers
  *
- * The HTTP side is blocking — localhost request/response cycles
- * complete in sub-millisecond time and the event loop can tolerate
- * a brief stall during send(). Non-blocking + poll would add
- * complexity for no measurable win on localhost.
+ * Both sides wait in poll so a stalled peer is bounded by the call
+ * deadline, and so SIGINT/SIGTERM is noticed while the socket buffer
+ * is full. A blocking write is not interrupted on this kernel, so
+ * the deadline and the shutdown flag have to be checked from poll
+ * (🎯T57).
  * ============================================================= */
 
-static int write_all_fd(int fd, const void *buf, size_t n) {
+static int poll_remaining_ms(long long deadline_ms);
+
+static int write_all_fd(int fd, const void *buf, size_t n,
+                        long long deadline_ms) {
+    /* A blocking write of the remainder waits until the peer has
+     * taken all of it, so the deadline never runs. Non-blocking
+     * for this call only: the following read still wants the
+     * socket in blocking mode. */
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    int flipped = 0;
+    if ((flags & O_NONBLOCK) == 0) {
+        if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+            return -1;
+        }
+        flipped = 1;
+    }
+
     const char *p = buf;
     size_t left = n;
+    int rc = 0;
     while (left > 0) {
+        if (mcpbridge_shutdown_requested()) {
+            errno = EINTR;
+            rc = -1;
+            break;
+        }
+        int timeout = poll_remaining_ms(deadline_ms);
+        if (timeout == 0) {
+            errno = ETIMEDOUT;
+            rc = -1;
+            break;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+        int pr = poll(&pfd, 1, timeout);
+        if (pr == 0) {
+            if (deadline_ms > 0 && http_monotonic_ms() >= deadline_ms) {
+                errno = ETIMEDOUT;
+                rc = -1;
+                break;
+            }
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                if (mcpbridge_shutdown_requested()) {
+                    errno = EINTR;
+                    rc = -1;
+                    break;
+                }
+                continue;
+            }
+            rc = -1;
+            break;
+        }
         ssize_t w = write(fd, p, left);
         if (w > 0) {
             p    += (size_t)w;
@@ -237,13 +291,27 @@ static int write_all_fd(int fd, const void *buf, size_t n) {
         if (w == -1 && errno == EINTR) {
             if (mcpbridge_shutdown_requested()) {
                 errno = EINTR;
-                return -1;
+                rc = -1;
+                break;
             }
             continue;
         }
-        return -1;
+        if (w == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        }
+        rc = -1;
+        break;
     }
-    return 0;
+
+    if (flipped) {
+        int saved = errno;
+        if (fcntl(fd, F_SETFL, flags) != 0 && rc == 0) {
+            rc = -1;
+        } else {
+            errno = saved;
+        }
+    }
+    return rc;
 }
 
 /* Milliseconds to block in poll, or -1 when the call has no deadline.
@@ -326,8 +394,26 @@ struct http_response {
     int    is_sse;            /* 1 if Content-Type: text/event-stream */
     long   content_length;    /* -1 if unknown / chunked */
     int    is_chunked;
-    char   session_id[128];   /* captured from MCP-Session-Id header; "" if none */
+    char  *session_id;        /* heap copy of MCP-Session-Id; NULL if none */
+    int    session_id_bad;    /* 1 if a session id had a byte outside
+                               * visible ASCII; nothing is stored */
 };
+
+/* The MCP transport spec limits a session id to visible ASCII. The
+ * value is copied into every later request header, where a bare CR
+ * or LF would start a header line of the upstream's choosing. */
+#define SESSION_ID_BYTE_MIN 0x21
+#define SESSION_ID_BYTE_MAX 0x7E
+
+static int session_id_is_visible_ascii(const char *value) {
+    for (const unsigned char *p = (const unsigned char *)value;
+         *p != '\0'; p++) {
+        if (*p < SESSION_ID_BYTE_MIN || *p > SESSION_ID_BYTE_MAX) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 /* Case-insensitive ASCII compare. strcasecmp is in POSIX but not
  * strict C99 — be explicit to avoid portability surprises. */
@@ -446,8 +532,16 @@ static int parse_response_headers(char *hdr, size_t hdr_len,
                         }
                     } else if (ci_eq(name, "MCP-Session-Id")
                             || ci_eq(name, "Mcp-Session-Id")) {
-                        snprintf(out->session_id, sizeof(out->session_id),
-                                 "%s", value);
+                        /* The whole value. A fixed buffer kept a
+                         * prefix, and the next POST then looked like
+                         * a different session (🎯T55). */
+                        free(out->session_id);
+                        out->session_id = NULL;
+                        if (!session_id_is_visible_ascii(value)) {
+                            out->session_id_bad = 1;
+                        } else if (value[0] != '\0') {
+                            out->session_id = xstrdup(value);
+                        }
                     }
                 }
             }
@@ -780,7 +874,7 @@ static void msg_queue_clear(struct msg_queue *q) {
 
 struct http_self {
     struct http_url   url;
-    char              session_id[128];   /* "" until initialize response */
+    char             *session_id;       /* NULL until initialize response */
     int               started;
 
     /* Per-tool-call deadline budget (milliseconds). A POST that
@@ -817,11 +911,6 @@ static void http_enqueue(struct http_self *h, const char *bytes, size_t n) {
 /* Adapter: the SSE parser emits each complete data-event body via
  * transport_on_message. We rebind that to the queue instead,
  * because pump() delivers to the real on_msg later. */
-static void sse_to_queue(void *vctx, const char *line, size_t len) {
-    struct http_self *h = vctx;
-    http_enqueue(h, line, len);
-}
-
 /* Adapter for the chunked body sink: feed raw chunk-body bytes into
  * either the SSE parser or directly accumulate into a buffer (for
  * plain application/json responses). */
@@ -833,12 +922,19 @@ struct body_ctx {
     size_t             json_len;
     size_t             json_cap;
     int                json_overflow;  /* body exceeded HTTP_BODY_MAX */
+    int                emitted;        /* JSON-RPC messages queued */
 };
+
+static void sse_to_queue(void *vctx, const char *line, size_t len) {
+    struct body_ctx *b = vctx;
+    b->emitted++;
+    http_enqueue(b->h, line, len);
+}
 
 static void body_accept(void *vctx, const char *bytes, size_t n) {
     struct body_ctx *b = vctx;
     if (b->is_sse) {
-        sse_parser_feed(&b->sse, bytes, n, sse_to_queue, b->h);
+        sse_parser_feed(&b->sse, bytes, n, sse_to_queue, b);
         return;
     }
     /* Accumulate plain JSON body for single-shot delivery. */
@@ -1030,9 +1126,14 @@ static int http_post_once(struct http_self *h,
         return -1;
     }
 
-    /* Build request. */
-    char header[1024];
-    int n = snprintf(header, sizeof(header),
+    /* Build request. The session id is unbounded apart from the
+     * response-header cap, so the request buffer is sized to it
+     * rather than a fixed 1 KiB that could drop the tail. */
+    const char *sid = (h->session_id != NULL) ? h->session_id : "";
+    size_t header_cap = 256 + sizeof(h->url.host) + sizeof(h->url.path)
+                      + strlen(sid);
+    char *header = xmalloc(header_cap);
+    int n = snprintf(header, header_cap,
         "POST %s HTTP/1.1\r\n"
         "Host: %s:%d\r\n"
         "Content-Type: application/json\r\n"
@@ -1045,23 +1146,28 @@ static int http_post_once(struct http_self *h,
         h->url.path,
         h->url.host, h->url.port,
         MCP_PROTOCOL_VERSION,
-        h->session_id[0] ? "MCP-Session-Id: " : "",
-        h->session_id[0] ? h->session_id : "",
-        h->session_id[0] ? "\r\n" : "",
+        sid[0] ? "MCP-Session-Id: " : "",
+        sid[0] ? sid : "",
+        sid[0] ? "\r\n" : "",
         body_len);
-    if (n <= 0 || (size_t)n >= sizeof(header)) {
+    if (n <= 0 || (size_t)n >= header_cap) {
         log_error("http: request header overflow (n=%d)", n);
+        free(header);
         close(fd);
         errno = EMSGSIZE;
         return -1;
     }
 
-    if (write_all_fd(fd, header, (size_t)n) != 0) {
-        log_error("http: write request header: %s", strerror(errno));
+    if (write_all_fd(fd, header, (size_t)n, deadline_ms) != 0) {
+        int saved = errno;
+        log_error("http: write request header: %s", strerror(saved));
+        free(header);
         close(fd);
+        errno = saved;
         return -1;
     }
-    if (body_len > 0 && write_all_fd(fd, body_bytes, body_len) != 0) {
+    free(header);
+    if (body_len > 0 && write_all_fd(fd, body_bytes, body_len, deadline_ms) != 0) {
         log_error("http: write request body: %s", strerror(errno));
         close(fd);
         return -1;
@@ -1079,6 +1185,7 @@ static int http_post_once(struct http_self *h,
 
     struct http_response resp;
     if (parse_response_headers(hdr_buf, header_end, &resp) != 0) {
+        free(resp.session_id);
         close(fd);
         return -1;
     }
@@ -1094,12 +1201,14 @@ static int http_post_once(struct http_self *h,
          * Without a session id (the very first request), 4xx is a
          * genuine error — we have nothing to re-handshake from. */
         int stale = (resp.status >= 400 && resp.status < 500
-                  && h->session_id[0] != '\0');
+                  && h->session_id != NULL && h->session_id[0] != '\0');
+        free(resp.session_id);
         if (stale) {
             log_info("http: status %d from %s with active session "
                      "id; upstream session is stale, signalling "
                      "reinit", resp.status, h->url.path);
-            h->session_id[0] = '\0';
+            free(h->session_id);
+            h->session_id = NULL;
             close(fd);
             errno = ESTALE;
             return -1;
@@ -1111,13 +1220,29 @@ static int http_post_once(struct http_self *h,
         return -1;
     }
 
-    /* Capture session id if this was initialize (or any response
-     * carrying one — we don't try to be clever about when). */
-    if (resp.session_id[0] != '\0') {
-        snprintf(h->session_id, sizeof(h->session_id), "%s",
-                 resp.session_id);
-        log_debug("http: session id captured (%s)", h->session_id);
+    /* A session id that cannot be sent back safely fails the
+     * response. Nothing is stored, and the id is not logged. */
+    if (resp.session_id_bad) {
+        log_error("http: MCP-Session-Id from %s has a byte outside "
+                  "visible ASCII; failing the response", h->url.path);
+        free(resp.session_id);
+        close(fd);
+        errno = EPROTO;
+        return -1;
     }
+
+    /* Capture session id if this was initialize (or any response
+     * carrying one — we don't try to be clever about when). The id
+     * is a credential for the upstream session: log its length, not
+     * its value. */
+    if (resp.session_id != NULL && resp.session_id[0] != '\0') {
+        char *copy = xstrdup(resp.session_id);
+        free(h->session_id);
+        h->session_id = copy;
+        log_debug("http: session id captured (%zu bytes)",
+                  strlen(h->session_id));
+    }
+    free(resp.session_id);
 
     /* Stream the body into the queue. */
     struct body_ctx body = {0};
@@ -1154,11 +1279,43 @@ static int http_post_once(struct http_self *h,
             m--;
         }
         http_enqueue(h, body.json_buf, m);
+        body.emitted++;
     }
+    /* A data line closed by EOF never sees the blank line the parser
+     * uses as an event terminator. Flush it once. An event that
+     * already ended on a blank line has data_len 0, so this does not
+     * deliver it twice. Overflow is already EPROTO and is not flushed
+     * (🎯T53). */
+    if (rc == 0 && body.is_sse && body.sse.data_len > 0 && !body.sse.overflow) {
+        sse_to_queue(&body, body.sse.data, body.sse.data_len);
+        body.sse.data_len = 0;
+    }
+    int sse_pending = body.is_sse && body.sse.data_len > 0
+                   && !body.sse.overflow;
     if (body.is_sse) {
         sse_parser_free(&body.sse);
     }
     free(body.json_buf);
+
+    /* A request that produced no JSON-RPC message (an empty 202 is
+     * the usual shape) must not look like success. The id was
+     * already counted, and nothing will ever decrement it.
+     * Notifications are allowed to complete with an empty 202. */
+    if (rc == 0 && body.emitted == 0 && !sse_pending) {
+        struct mcp_msg req = {0};
+        int is_request = 0;
+        if (body_bytes != NULL
+            && mcp_msg_parse((const char *)body_bytes, body_len, &req)
+                   == MCP_PARSE_OK) {
+            is_request = (req.kind == MCP_KIND_REQUEST);
+        }
+        mcp_msg_free(&req);
+        if (is_request) {
+            log_error("http: 2xx response carried no JSON-RPC message");
+            errno = EPROTO;
+            return -1;
+        }
+    }
     return rc;
 }
 
@@ -1178,7 +1335,8 @@ static int http_start(void *vself) {
         fcntl(h->wake_fds[0], F_SETFL, flags | O_NONBLOCK);
     }
     h->started = 1;
-    h->session_id[0] = '\0';
+    free(h->session_id);
+    h->session_id = NULL;
     log_debug("http_start: target=http://%s:%d%s",
               h->url.host, h->url.port, h->url.path);
     return 0;
@@ -1190,7 +1348,8 @@ static int http_stop(void *vself) {
     if (h->wake_fds[1] >= 0) { close(h->wake_fds[1]); h->wake_fds[1] = -1; }
     msg_queue_clear(&h->queue);
     h->started = 0;
-    h->session_id[0] = '\0';
+    free(h->session_id);
+    h->session_id = NULL;
     return 0;
 }
 

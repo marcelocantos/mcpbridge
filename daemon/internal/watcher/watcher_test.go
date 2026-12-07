@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 type fakeBcast struct {
@@ -370,5 +372,161 @@ func TestWatcher_ChangeDetectionRequiresRealChange(t *testing.T) {
 	}
 	if w.changedLocked(binPath) {
 		t.Error("second look at the same revision reported as changed")
+	}
+}
+
+// 🎯T54. An overflow carries no Event. Retargeting a watched symlink
+// and then delivering only ErrEventOverflow must still reload that
+// path, and must not reload a path whose signature did not change.
+func TestOverflowRescans(t *testing.T) {
+	dir := shortTempDir(t)
+	oldTarget := filepath.Join(dir, "old")
+	newTarget := filepath.Join(dir, "new")
+	link := filepath.Join(dir, "current")
+	untouched := filepath.Join(dir, "untouched")
+	if err := os.WriteFile(oldTarget, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newTarget, []byte("v2-different"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(untouched, []byte("same"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(oldTarget, link); err != nil {
+		t.Fatal(err)
+	}
+
+	bc := &fakeBcast{}
+	w, _ := startWatcher(t, bc)
+	if err := w.Track(1, "linked", link); err != nil {
+		t.Fatalf("Track link: %v", err)
+	}
+	if err := w.Track(2, "plain", untouched); err != nil {
+		t.Fatalf("Track plain: %v", err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(newTarget, link); err != nil {
+		t.Fatal(err)
+	}
+
+	// No Event is delivered. The overflow branch is the only signal.
+	w.rescanOverflow()
+	time.Sleep(200 * time.Millisecond)
+
+	if got := bc.count.Load(); got != 1 {
+		t.Fatalf("overflow dropped a real binary change: reloads=%d, want 1", got)
+	}
+	bc.mu.Lock()
+	name := bc.lastName
+	bc.mu.Unlock()
+	if name != "linked" {
+		t.Fatalf("reloaded %q, want linked", name)
+	}
+
+	// A second overflow, with nothing changed, is not itself a change.
+	w.rescanOverflow()
+	time.Sleep(200 * time.Millisecond)
+	if got := bc.count.Load(); got != 1 {
+		t.Fatalf("unchanged path reloaded on overflow: reloads=%d, want 1", got)
+	}
+}
+
+func TestOverflowStatFailureSchedules(t *testing.T) {
+	dir := shortTempDir(t)
+	binPath := filepath.Join(dir, "gone")
+	if err := os.WriteFile(binPath, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bc := &fakeBcast{}
+	w, _ := startWatcher(t, bc)
+	if err := w.Track(1, "gone", binPath); err != nil {
+		t.Fatalf("Track: %v", err)
+	}
+	if err := os.Remove(binPath); err != nil {
+		t.Fatal(err)
+	}
+	w.rescanOverflow()
+	time.Sleep(200 * time.Millisecond)
+	if got := bc.count.Load(); got != 1 {
+		t.Fatalf("stat failure on overflow did not schedule: reloads=%d", got)
+	}
+}
+
+// 🎯T54. The two tests above call rescanOverflow directly, so they pass
+// with the overflow branch of Run still only logging. This one
+// delivers fsnotify.ErrEventOverflow to Run on the error channel, with
+// no Event, which is the only way production reaches the rescan. The
+// channel is the test's own: sending on fsnotify's channel from
+// outside races with the library closing it.
+func TestOverflowErrorReachesRescanThroughRun(t *testing.T) {
+	dir := shortTempDir(t)
+	oldTarget := filepath.Join(dir, "old")
+	newTarget := filepath.Join(dir, "new")
+	link := filepath.Join(dir, "current")
+	if err := os.WriteFile(oldTarget, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newTarget, []byte("v2-different"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(oldTarget, link); err != nil {
+		t.Fatal(err)
+	}
+
+	bc := &fakeBcast{}
+	w, err := New(bc)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	w.SetCoalesceWindow(50 * time.Millisecond)
+	errs := make(chan error)
+	w.errs = errs
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		w.Run(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		w.Close()
+		<-done
+	})
+
+	if err := w.Track(1, "linked", link); err != nil {
+		t.Fatalf("Track link: %v", err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(newTarget, link); err != nil {
+		t.Fatal(err)
+	}
+
+	const deliverWait = 5 * time.Second
+	select {
+	case errs <- fsnotify.ErrEventOverflow:
+	case <-time.After(deliverWait):
+		t.Fatal("Run did not take the overflow error")
+	}
+
+	const reloadWait = 5 * time.Second
+	deadline := time.Now().Add(reloadWait)
+	for bc.count.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Let a second, wrong reload land before counting.
+	time.Sleep(200 * time.Millisecond)
+	if got := bc.count.Load(); got != 1 {
+		t.Fatalf("overflow error delivered to Run: reloads=%d, want 1", got)
+	}
+	bc.mu.Lock()
+	name := bc.lastName
+	bc.mu.Unlock()
+	if name != "linked" {
+		t.Fatalf("reloaded %q, want linked", name)
 	}
 }

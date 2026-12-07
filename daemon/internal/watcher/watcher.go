@@ -62,7 +62,10 @@ type fileSig struct {
 // registrations and broadcasts a reload to the matching name(s) when a
 // watched path's contents change.
 type Watcher struct {
-	fs       *fsnotify.Watcher
+	fs *fsnotify.Watcher
+	// errs is fs.Errors. Run reads it through this field so a test
+	// can deliver an error without sending on fsnotify's own channel.
+	errs     <-chan error
 	bcast    Broadcaster
 	coalesce time.Duration
 
@@ -86,6 +89,7 @@ func New(bcast Broadcaster) (*Watcher, error) {
 	}
 	return &Watcher{
 		fs:       fs,
+		errs:     fs.Errors,
 		bcast:    bcast,
 		coalesce: DefaultCoalesceWindow,
 		byConn:   make(map[uint64]watchEntry),
@@ -117,12 +121,17 @@ func (w *Watcher) Run(ctx context.Context) {
 				return
 			}
 			w.handleEvent(ev)
-		case err, ok := <-w.fs.Errors:
+		case err, ok := <-w.errs:
 			if !ok {
 				return
 			}
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
 				slog.Warn("watcher: fsnotify overflow")
+				// Overflow drops events. A rename that never arrives
+				// would leave the registered binary stale, so rescan
+				// every watched path and reload the ones whose
+				// signature changed (🎯T54).
+				w.rescanOverflow()
 				continue
 			}
 			slog.Warn("watcher: fsnotify error", "err", err)
@@ -318,6 +327,39 @@ func (w *Watcher) handleEvent(ev fsnotify.Event) {
 		return
 	}
 	for _, name := range names {
+		w.scheduleReload(name, coalesce)
+	}
+}
+
+// rescanOverflow is the overflow path. It does not treat the overflow
+// itself as a content change: a path is scheduled only when
+// changedLocked says the signature differs, or the stat fails, which
+// is the same comparison a delivered event uses.
+func (w *Watcher) rescanOverflow() {
+	w.mu.Lock()
+	byAbs := make(map[string][]string)
+	for _, e := range w.byConn {
+		names := byAbs[e.abs]
+		seen := false
+		for _, n := range names {
+			if n == e.name {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			byAbs[e.abs] = append(names, e.name)
+		}
+	}
+	coalesce := w.coalesce
+	var fire []string
+	for abs, names := range byAbs {
+		if w.changedLocked(abs) {
+			fire = append(fire, names...)
+		}
+	}
+	w.mu.Unlock()
+	for _, name := range fire {
 		w.scheduleReload(name, coalesce)
 	}
 }

@@ -33,6 +33,7 @@ struct stdio_self {
     unsigned char     status_bytes[sizeof(int32_t)];
     int               stdin_fd;     /* parent-side write end of child's stdin */
     int               stdout_fd;    /* parent-side read  end of child's stdout */
+    int               stdout_eof;   /* 1 once stdout has returned 0 */
     int               reader_live;  /* 1 when `reader` is initialised */
     struct mcp_reader reader;       /* framing buffer for pump() */
 };
@@ -253,6 +254,14 @@ static void monitor_run(int death_rd, int status_wr, pid_t server) {
     }
 }
 
+static int set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags == -1) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
 static void reader_reset(struct stdio_self *s) {
     if (s->reader_live) {
         mcp_reader_free(&s->reader);
@@ -395,8 +404,27 @@ static int stdio_start(void *vself) {
         fcntl(status_pipe[0], F_SETFL, fl | O_NONBLOCK);
     }
 
+    /* Both ends are non-blocking so a large write can drain stdout
+     * instead of stalling the loop thread. A blocking write of the
+     * whole frame deadlocks when the child fills the stdout pipe
+     * before it finishes reading the request (🎯T48). */
+    if (set_nonblock(in_pipe[1]) != 0 || set_nonblock(out_pipe[0]) != 0) {
+        int saved = errno;
+        kill(mon, SIGKILL);
+        waitpid(mon, NULL, 0);
+        kill((pid_t)sp, SIGKILL);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(death_pipe[1]);
+        close(status_pipe[0]);
+        errno = saved;
+        log_error("stdio_start: O_NONBLOCK: %s", strerror(saved));
+        return -1;
+    }
+
     s->stdin_fd     = in_pipe[1];
     s->stdout_fd    = out_pipe[0];
+    s->stdout_eof   = 0;
     s->pid          = (pid_t)sp;
     s->monitor_pid  = mon;
     s->death_fd     = death_pipe[1];
@@ -527,37 +555,48 @@ static int stdio_poll_fd(void *vself) {
     return s->stdout_fd;
 }
 
-static int stdio_pump(void *vself,
-                      transport_on_message on_msg, void *ctx) {
-    struct stdio_self *s = vself;
+/* Read every byte currently available on stdout into the framing
+ * buffer. Returns 0 on EAGAIN or EOF, -1 on a hard read error.
+ * Bytes read here stay in the reader until pump pops them, including
+ * bytes pulled in while send is unblocking a full pipe. */
+static int fill_reader_from_stdout(struct stdio_self *s) {
     if (s->stdout_fd < 0) {
         errno = EBADF;
         return -1;
     }
+    if (s->stdout_eof) {
+        return 0;
+    }
     if (!s->reader_live) {
         reader_reset(s);
     }
-
     char buf[8192];
-    ssize_t r;
-    do {
-        r = read(s->stdout_fd, buf, sizeof(buf));
-    } while (r == -1 && errno == EINTR);
-
-    if (r == 0) {
-        return 1; /* EOF */
-    }
-    if (r < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    for (;;) {
+        ssize_t r;
+        do {
+            r = read(s->stdout_fd, buf, sizeof(buf));
+        } while (r == -1 && errno == EINTR);
+        if (r == 0) {
+            s->stdout_eof = 1;
             return 0;
         }
-        log_error("stdio_pump: read(fd=%d): %s",
-                  s->stdout_fd, strerror(errno));
-        return -1;
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            log_error("stdio: read(fd=%d): %s",
+                      s->stdout_fd, strerror(errno));
+            return -1;
+        }
+        mcp_reader_feed(&s->reader, buf, (size_t)r);
     }
+}
 
-    mcp_reader_feed(&s->reader, buf, (size_t)r);
-
+static int pop_stdout_messages(struct stdio_self *s,
+                               transport_on_message on_msg, void *ctx) {
+    if (!s->reader_live) {
+        return 0;
+    }
     for (;;) {
         const char *line = NULL;
         size_t      len  = 0;
@@ -583,6 +622,26 @@ static int stdio_pump(void *vself,
     }
 }
 
+static int stdio_pump(void *vself,
+                      transport_on_message on_msg, void *ctx) {
+    struct stdio_self *s = vself;
+    if (s->stdout_fd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (fill_reader_from_stdout(s) != 0) {
+        return -1;
+    }
+    int popped = pop_stdout_messages(s, on_msg, ctx);
+    if (popped != 0) {
+        return popped;
+    }
+    if (s->stdout_eof) {
+        return 1;
+    }
+    return 0;
+}
+
 static int stdio_send(void *vself, const void *bytes, size_t n) {
     struct stdio_self *s = vself;
     if (s->stdin_fd < 0) {
@@ -592,13 +651,41 @@ static int stdio_send(void *vself, const void *bytes, size_t n) {
     const char *p = bytes;
     size_t left = n;
     while (left > 0) {
-        ssize_t w = write(s->stdin_fd, p, left);
+        ssize_t w;
+        do {
+            w = write(s->stdin_fd, p, left);
+        } while (w == -1 && errno == EINTR);
         if (w > 0) {
             p    += (size_t)w;
             left -= (size_t)w;
             continue;
         }
-        if (w == -1 && errno == EINTR) {
+        if (w == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* The request pipe is full. The child is often blocked
+             * writing stdout. Drain that pipe, then wait until either
+             * side can move. */
+            if (fill_reader_from_stdout(s) != 0) {
+                return -1;
+            }
+            struct pollfd pfds[2];
+            pfds[0].fd = s->stdin_fd;
+            pfds[0].events = POLLOUT;
+            pfds[0].revents = 0;
+            nfds_t np = 1;
+            if (!s->stdout_eof && s->stdout_fd >= 0) {
+                pfds[1].fd = s->stdout_fd;
+                pfds[1].events = POLLIN;
+                pfds[1].revents = 0;
+                np = 2;
+            }
+            int pr;
+            do {
+                pr = poll(pfds, np, -1);
+            } while (pr < 0 && errno == EINTR);
+            if (pr < 0) {
+                log_error("stdio_send: poll: %s", strerror(errno));
+                return -1;
+            }
             continue;
         }
         log_error("stdio_send: write: %s", strerror(errno));

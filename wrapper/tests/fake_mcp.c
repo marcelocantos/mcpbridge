@@ -27,6 +27,26 @@
  * SIGPIPE. e2e_sigkill_reap_test uses this so the process disappears
  * only when the parent-death monitor kills it. A child that exits on
  * EOF makes that test pass with the monitor removed. */
+/* FAKE_MCP_GARBAGE_REQUESTS=N: the next N non-initialize requests
+ * are answered with a single non-JSON line instead of a result.
+ * Later requests are handled normally (🎯T52). */
+static int take_garbage_request(void) {
+    static int loaded = 0;
+    static int left = 0;
+    if (!loaded) {
+        loaded = 1;
+        const char *v = getenv("FAKE_MCP_GARBAGE_REQUESTS");
+        if (v != NULL && v[0] != '\0') {
+            left = atoi(v);
+        }
+    }
+    if (left <= 0) {
+        return 0;
+    }
+    left--;
+    return 1;
+}
+
 static int ignore_stdin_eof(void) {
     const char *v = getenv("FAKE_MCP_IGNORE_EOF");
     return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
@@ -156,6 +176,15 @@ static void handle_line(const char *line, size_t len) {
 
     const char *m = method->valuestring;
     cJSON *resp = NULL;
+
+    if (strcmp(m, "initialize") != 0
+        && strncmp(m, "notifications/", 14) != 0
+        && take_garbage_request()) {
+        fputs("{not json}\n", stdout);
+        fflush(stdout);
+        cJSON_Delete(root);
+        return;
+    }
 
     if (strcmp(m, "initialize") == 0) {
         resp = handle_initialize(id);

@@ -294,6 +294,74 @@ enum {
     k_skipped_nofile     = 100000
 };
 
+/* 🎯T48. A child that fills the stdout pipe before it reads the
+ * request, and a parent that writes the whole request before it
+ * reads stdout, block each other. The outer alarm is 5 seconds:
+ * exit 0 means both sides finished; SIGALRM is the deadlock. */
+static void test_large_write_does_not_deadlock(void) {
+    const size_t n = 1024u * 1024u;
+    pid_t tester = fork();
+    if (tester < 0) {
+        CHECK(0, "forked deadlock probe");
+        return;
+    }
+    if (tester == 0) {
+        if (setpgid(0, 0) != 0) {
+            _exit(4);
+        }
+        alarm(5);
+        char nbytes[32];
+        snprintf(nbytes, sizeof(nbytes), "%zu", n);
+        char *argv[] = {
+            (char *)"./tests/fake_echo",
+            (char *)"--fill-then-read",
+            nbytes,
+            NULL,
+        };
+        struct transport *t = transport_stdio_new("./tests/fake_echo", argv);
+        if (t == NULL || transport_start(t) != 0) {
+            _exit(4);
+        }
+        char *payload = malloc(n + 1);
+        if (payload == NULL) {
+            _exit(4);
+        }
+        memset(payload, 'B', n);
+        payload[n] = '\n';
+        int rc = transport_send(t, payload, n + 1);
+        free(payload);
+        if (rc != 0) {
+            _exit(2);
+        }
+        int status = 0;
+        int reap = 0;
+        for (int i = 0; i < 50; i++) {
+            reap = transport_stdio_reap(t, &status);
+            if (reap == 1) {
+                break;
+            }
+            struct timespec ts = { .tv_nsec = 20 * 1000 * 1000L };
+            nanosleep(&ts, NULL);
+        }
+        transport_destroy(t);
+        if (reap == 1 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            _exit(0);
+        }
+        _exit(3);
+    }
+    if (setpgid(tester, tester) != 0 && errno != EACCES) {
+        /* The child may have won the race and already set the group. */
+    }
+    int st = 0;
+    while (waitpid(tester, &st, 0) < 0 && errno == EINTR) {
+    }
+    kill(-tester, SIGKILL);
+    int exited = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    CHECK(exited,
+          "1 MiB request against a child that writes 1 MiB first "
+          "finishes inside 5s");
+}
+
 static void test_monitor_closes_high_fd(void) {
     struct rlimit saved;
     int have_saved = getrlimit(RLIMIT_NOFILE, &saved) == 0;
@@ -384,6 +452,7 @@ int main(void) {
     test_exec_failure();
     test_payload_over_cap();
     test_monitor_closes_high_fd();
+    test_large_write_does_not_deadlock();
 
     if (fail_count > 0) {
         fprintf(stderr, "%d transport_stdio_test assertion(s) failed\n", fail_count);

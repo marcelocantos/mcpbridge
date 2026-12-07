@@ -563,7 +563,10 @@ void dispatch_on_child(struct dispatch *d, const struct mcp_msg *m) {
          * so the agent sees its answer promptly. */
         send_raw_with_newline(&d->sink, 0 /* to upstream */,
                               m->raw, m->raw_len);
-        if (d->in_flight > 0) {
+        /* The id was pushed with the request. A bare decrement
+         * leaves it on the list, and the next settle answers an
+         * initialize the agent already has (🎯T51). */
+        if (!inflight_remove(d, &m->id) && d->in_flight > 0) {
             d->in_flight--;
         }
         d->sink.emit_event(d->sink.ctx, ev);

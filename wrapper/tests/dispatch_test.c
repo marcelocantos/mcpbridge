@@ -892,6 +892,60 @@ static void test_settle_answers_abandoned_requests(void) {
 
 /* Settling with nothing outstanding must be silent and harmless —
  * it runs on every swap, including the orderly ones. */
+/* 🎯T51. The first child response used to decrement in_flight and
+ * leave the initialize id on the outstanding list, so the next
+ * settle wrote a second answer for an id the agent already has. */
+static void test_initialize_id_is_not_settled_again(void) {
+    struct fsm fsm;
+    fsm_init(&fsm);
+    struct fake_sink_state sink_state = {0};
+    struct dispatch_sink sink = {
+        .send_upstream = fake_send_upstream,
+        .send_child    = fake_send_child,
+        .emit_event    = fake_emit_event,
+        .ctx           = &sink_state,
+    };
+    struct dispatch *d = dispatch_new(&fsm, &sink);
+    struct mcp_msg req = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    struct mcp_msg resp = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}");
+    dispatch_on_upstream(d, &req);
+    dispatch_on_child(d, &resp);
+    CHECK(dispatch_initialized(d) == 1, "handshake completed");
+    CHECK(dispatch_in_flight(d) == 0, "count is zero");
+    sink_state.up_len = 0;
+    dispatch_settle_in_flight(d, "reload");
+    sink_state.up_buf[sink_state.up_len < FAKE_BUF_CAP
+                          ? sink_state.up_len : FAKE_BUF_CAP - 1] = '\0';
+    CHECK(strstr(sink_state.up_buf, "\"id\":1") == NULL,
+          "settle must not answer initialize a second time");
+
+    /* A later response still removes its own id. */
+    fsm_step(&fsm, FSM_EV_INITIALIZE_OK);
+    struct mcp_msg later = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}");
+    struct mcp_msg later_resp = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}");
+    dispatch_on_upstream(d, &later);
+    CHECK(dispatch_in_flight(d) == 1, "later request counted");
+    dispatch_on_child(d, &later_resp);
+    CHECK(dispatch_in_flight(d) == 0, "later response removed its id");
+
+    /* Replay counts an initialize with no list node. Settle must
+     * still clear that count (🎯T21). */
+    dispatch_replay_initialize(d);
+    CHECK(dispatch_in_flight(d) == 1, "replay counted without a list node");
+    dispatch_settle_in_flight(d, "reload");
+    CHECK(dispatch_in_flight(d) == 0, "settle clears the replay count");
+
+    mcp_msg_free(&req);
+    mcp_msg_free(&resp);
+    mcp_msg_free(&later);
+    mcp_msg_free(&later_resp);
+    dispatch_free(d);
+}
+
 static void test_settle_noop_when_idle(void) {
     struct fsm f;
     fsm_to_running(&f);
@@ -930,6 +984,7 @@ int main(void) {
     test_replay_noop_without_cache();
     test_settle_answers_abandoned_requests();
     test_settle_noop_when_idle();
+    test_initialize_id_is_not_settled_again();
 
     if (fail_count > 0) {
         fprintf(stderr, "%d dispatch_test assertion(s) failed\n", fail_count);

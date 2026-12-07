@@ -51,6 +51,11 @@ static char current_session_id[64] = "sess-fake-1";
  * the per-request-failure survival e2e (Fable-5 F5). */
 static char fail_5xx_method[64] = "";
 
+/* When set (via --garbage-method), that method is answered HTTP 200
+ * with a non-JSON body. The wrapper must fail that request and keep
+ * the session (🎯T52). */
+static char garbage_method[64] = "";
+
 static void handle_sig(int s) {
     (void)s;
     stopping = 1;
@@ -329,6 +334,23 @@ static void serve_one(int cfd) {
         return;
     }
 
+    if (garbage_method[0] != '\0' && strcmp(method, garbage_method) == 0) {
+        logv("response: 200 non-JSON body for method %s", method);
+        const char err_body[] = "{not json}";
+        char hdr[256];
+        int hn = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n"
+            "\r\n",
+            sizeof(err_body) - 1);
+        write_all(cfd, hdr, (size_t)hn);
+        write_all(cfd, err_body, sizeof(err_body) - 1);
+        cJSON_Delete(parsed);
+        return;
+    }
+
     /* Reject any non-initialize request whose session id doesn't
      * match the current one. This is the canonical session-loss
      * shape — what mcp-go's session middleware does after a restart.
@@ -399,6 +421,11 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--fail-5xx-method") == 0 && i + 1 < argc) {
             snprintf(fail_5xx_method, sizeof(fail_5xx_method), "%s",
+                     argv[++i]);
+            continue;
+        }
+        if (strcmp(argv[i], "--garbage-method") == 0 && i + 1 < argc) {
+            snprintf(garbage_method, sizeof(garbage_method), "%s",
                      argv[++i]);
             continue;
         }

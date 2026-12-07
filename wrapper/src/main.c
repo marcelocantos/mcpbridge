@@ -580,6 +580,15 @@ static void child_on_message(void *vctx, const char *line, size_t len) {
     int pr = mcp_msg_parse(line, len, &m);
     if (pr != MCP_PARSE_OK) {
         log_warn("child: parse error %d on %zu-byte line", pr, len);
+        /* The bytes were the reply the agent is waiting on. When
+         * exactly one request is outstanding it is that reply: answer
+         * it. More than one cannot be attributed, so those ids stay
+         * until their own lines arrive. The agent's stdin is parsed
+         * in drain_reader and never reaches this function. */
+        if (dispatch_in_flight(c->dispatch) == 1) {
+            dispatch_settle_in_flight(c->dispatch,
+                "mcpbridge: malformed upstream response");
+        }
         return;
     }
     dispatch_on_child(c->dispatch, &m);
