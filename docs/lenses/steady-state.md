@@ -5,6 +5,7 @@
 - **Product class:** Daemon (`mcpbridge-daemon`, Go LaunchAgent `com.marcelocantos.mcpbridge-daemon`) + long-lived per-session proxy wrapper (`mcpbridge`, C; forks a per-server stdio `monitor_run` child process on `master`)
 - **Repository HEAD:** `1afc68676a75310b6b241969d13059d23fd31cb5` (branch `filler/lens-steady-state-2026-12-09`, branched from `master`)
 - **Mode:** Record-only, read-only pass (no builds, no test runs, no second daemon instance, no client connections, no credential/config/keychain reads)
+- **Intake:** 2026-12-09, verified against `5f62c3b` (the record commit; product sources are `1afc686`). Corrections are in [Intake corrections](#intake-corrections-2026-12-09). Targets filed there. No product code changed.
 
 ## Installed binary lineage
 
@@ -13,7 +14,7 @@
 - **Installed binary:** `/Users/marcelo/.local/libexec/pinned/mcpbridge/bin/mcpbridge-daemon` (PID `8235`, started `2026-12-09 05:57:48 +11:00`, `svc status mcpbridge-daemon` → `running`)
 - **Build info (`go version -m`):** `go1.24.13`, `main.Version=0.10.0`, `vcs.revision=9d38988056145fec632b0c4ef3c69f49e716c371`, `vcs.time=2026-09-17T07:30:41Z`, `vcs.modified=false`
 - **Gap vs `master` (`1afc686`):** 8 commits behind `master`.
-  - In `daemon/`: only `daemon/internal/socket/path.go` (6 lines) and `daemon/internal/watcher/watcher.go` (46 lines: `ErrEventOverflow` rescan, `T54`) changed between `9d38988` and `1afc686`. Neither adds timers, tickers, or idle background work, so the installed daemon's zero-client steady-state profile is representative of `master`.
+  - In `daemon/`: `daemon/internal/socket/path.go` (6 lines) and `daemon/internal/watcher/watcher.go` (46 lines: `ErrEventOverflow` rescan, `T54`) changed between `9d38988` and `1afc686`, plus `daemon/internal/watcher/watcher_test.go` (158 lines). The test file is not in the binary. Neither production file adds timers, tickers, or idle background work, so the installed daemon's zero-client steady-state profile is representative of `master`.
   - In `wrapper/`: substantial changes landed in `bc26507` and `1afc686`, notably the stdio `monitor_run` child process (`wrapper/src/transport_stdio.c:210-255`), which is present on `master` HEAD and not yet shipped in `v0.10.0`.
 
 ## Baseline measurements
@@ -60,7 +61,7 @@ The daemon itself is near-zero cost when no client is connected (`0` idle wakeup
 
 - **Where:** `wrapper/src/transport_stdio.c:210-255` (`monitor_run`), introduced in commit `bc26507` (present on `master`, not yet shipped in installed `v0.10.0`).
 - **Symptom:** Fixed-interval polling of a child process for exit.
-- **Evidence:** Every stdio-backed `mcpbridge` wrapper forks a long-lived `monitor_run` process whose steady-state loop calls `poll(&pfd, 1, 50)` followed by `waitpid(server, &st, WNOHANG)`. While both the wrapper and MCP server are completely idle, every stdio wrapper's monitor wakes up **20 times per second** (`72,000` idle wakeups/hour per wrapped stdio server). With 10 concurrent wrapped stdio servers across agent sessions, this produces **200 idle wakeups/second** continuously while nothing is happening. (Runtime wakeups not measured in read-only mode.)
+- **Evidence:** Every stdio-backed `mcpbridge` wrapper forks a long-lived `monitor_run` process. The loop waits on `death_rd` (`POLLIN`), the pipe the wrapper holds open, with a **50 ms** timeout, then calls `waitpid(server, &st, WNOHANG)`. The poll does not wait on the child. The timeout is what makes a child exit visible between death-pipe events. While both the wrapper and the MCP server are idle, the timeout fires and the monitor wakes **20 times per second** (`72,000` idle wakeups/hour per wrapped stdio server). With 10 concurrent wrapped stdio servers across agent sessions, this produces **200 idle wakeups/second** while nothing is happening. Runtime wakeups were not measured: no wrapper process was running.
 - **Trade-off:** Replacing the 50 ms poll with an event-driven child-exit path (portable `SIGCHLD` self-pipe written from a signal handler into the same `poll(..., -1)` as `death_rd`, or macOS `kqueue` `EVFILT_PROC` + `EVFILT_READ`) adds a signal/event delivery path and requires careful handling of `SIGCHLD` arriving before `poll` is entered, while eliminating idle wakeups and cutting exit-detection latency from up to 50 ms to immediate.
 - **Classification:** **design** (polling → events, per `steady-state.md`).
 
@@ -68,7 +69,7 @@ The daemon itself is near-zero cost when no client is connected (`0` idle wakeup
 
 - **Where:** `daemon/internal/watcher/watcher.go:216-223` (`w.fs.Add(dir)`), `watcher.go:296-332` (`handleEvent`), `launchd/com.marcelocantos.mcpbridge-daemon.plist:32` (`NumberOfFiles = 8192`).
 - **Symptom:** Resource and event amplification proportional to unrelated files in shared bin directories.
-- **Evidence:** `Watcher.Track` watches the parent directory of each registered `child_binary` so atomic renames and Homebrew symlink retargets are observed. On macOS, `github.com/fsnotify/fsnotify@v1.9.0/backend_kqueue.go:569` (`watchDirectoryFiles`) implements directory watching by calling `os.ReadDir(dir)` and opening an `O_EVTONLY` file descriptor for **every entry** in that directory; any later directory change triggers `dirChange`, which re-reads the entire directory and stats every entry. On this host, `/opt/homebrew/bin` contains **2,128** entries (`/usr/local/bin`: 66; `~/.local/bin`: 89). While 0 wrappers are connected (current baseline), `w.dirs` is empty and open FDs stay at `11`. Registering a single stdio wrapper pointing into `/opt/homebrew/bin` expands daemon FDs from `11` to **~2,140** (explaining why the LaunchAgent plist raises `NumberOfFiles` to `8192`), and every unrelated `brew install`/`brew upgrade` wakes `handleEvent`, locks `w.mu`, allocates `seen := make(map[string]bool)`, and scans `w.byConn`.
+- **Evidence:** `Watcher.Track` watches the parent directory of each registered `child_binary` so atomic renames and Homebrew symlink retargets are observed. On macOS, `github.com/fsnotify/fsnotify@v1.9.0/backend_kqueue.go:569` (`watchDirectoryFiles`) calls `os.ReadDir(dir)` and `addWatch` opens an `O_EVTONLY` descriptor for every entry that is not a socket or a named pipe (`backend_kqueue.go:347`, `system_darwin.go` `openMode`). `O_SYMLINK` is not set, so `open` follows a symlink and the descriptor is the target inode. A later directory `NOTE_WRITE` runs `dirChange` (`backend_kqueue.go:608`), which re-reads the directory and stats every entry. Intake on 2026-12-09 counted **2,129** entries in `/opt/homebrew/bin` (2,102 symlinks, 27 other, 0 sockets, 0 fifos), **66** in `/usr/local/bin`, and **90** in `~/.local/bin`. The pass snapshot was 2,128 / 66 / 89; the directory changed by the time of intake. While 0 wrappers are connected, `w.dirs` is empty and open FDs stay at `11`. Registering one stdio wrapper whose binary lives in `/opt/homebrew/bin` adds about **1 + 2,129** descriptors (directory plus every entry), about **2,141** on top of the idle set, which is why the LaunchAgent plist raises `NumberOfFiles` to `8192`. A `Write`, `Create`, or `Rename` for any of those entries reaches `handleEvent`, which then locks `w.mu`, allocates `seen`, and scans `w.byConn`. The live descriptor count with a wrapper attached was not measured.
 - **Trade-off:** On macOS, watching only the parent directory vnode (`EVFILT_VNODE` `NOTE_WRITE|NOTE_RENAME|NOTE_EXTEND`) plus each registered target file (`1 + K` FDs for `K` registered binaries instead of `1 + N_dir_files`), or using FSEvents, introduces a macOS-specific watcher path and must preserve detection of both symlink retargets and in-place overwrites.
 - **Classification:** **design** (new platform event delivery path).
 
@@ -76,7 +77,7 @@ The daemon itself is near-zero cost when no client is connected (`0` idle wakeup
 
 - **Where:** `wrapper/src/main.c:631-698` (`run_loop`).
 - **Symptom:** Fixed-interval polling of stdin for EOF + unconditional non-blocking `read(STDIN_FILENO, ...)` on every wakeup.
-- **Evidence:** `run_loop` hardcodes `int timeout_ms = 1000` in `poll(pfds, nfds, timeout_ms)` and unconditionally calls `pump_read(STDIN_FILENO, &up_reader)` on every iteration. Every running `mcpbridge` wrapper (both stdio and HTTP backends) therefore wakes **1 time per second** (`3,600` idle wakeups/hour per wrapper) forever while idle, issuing `read(0, ...)` → `EAGAIN` every second. The comment cites macOS `poll()` not reliably raising `POLLHUP` on the reader side of a named **FIFO**; production MCP clients attach stdin via anonymous pipes, not FIFOs, and macOS `kqueue` `EVFILT_READ` delivers `EV_EOF` on both pipes and FIFOs without a polling timeout. (Runtime wakeups not measured in read-only mode.)
+- **Evidence:** `run_loop` sets `timeout_ms = 1000` and polls three descriptors when they exist: stdin, the transport fd, and the daemon fd. It then calls `pump_read(STDIN_FILENO, &up_reader)` on every iteration, including when `poll` reported nothing. An idle wrapper connected to the daemon therefore wakes **1 time per second** (`3,600` idle wakeups/hour per wrapper), stdio and HTTP, and the read returns `EAGAIN`. The comment cites macOS `poll()` not reliably raising `POLLHUP` on the reader side of a named **FIFO**. Production MCP clients attach stdin via anonymous pipes. When the daemon client is absent, the timeout shrinks only if the reconnect remainder is under 1000 ms. It does not stretch to the 5 s cap, so the 1 Hz wake continues in standalone mode. Runtime wakeups were not measured: no wrapper process was running.
 - **Trade-off:** Blocking indefinitely (`timeout_ms = -1` when `ctx->daemon != NULL`) via `kqueue` on macOS (or restricting the 1 s poll workaround to named FIFOs) changes the EOF-detection delivery path and must be verified against both pipe and FIFO e2e tests.
 - **Classification:** **design** (polling → events).
 
@@ -88,21 +89,21 @@ The daemon itself is near-zero cost when no client is connected (`0` idle wakeup
 - **Trade-off:** Shrinking `r->buf` back to a small floor (e.g. 4–64 KiB) when drained costs a `realloc` if a session alternates between multi-megabyte and small messages.
 - **Classification:** **mechanical**.
 
-### 5. Standalone-mode daemon reconnect loop caps at 5 s forever — **design** (wrapper)
+### 5. Standalone-mode daemon reconnect loop caps at 5 s forever — **security** (wrapper)
 
-- **Where:** `wrapper/src/main.c:199-212` (`BACKOFF_INITIAL_MS=1000`, `BACKOFF_MAX_MS=5000`), `wrapper/src/main.c:751-761`.
-- **Symptom:** Constant-rate polling when the daemon is absent.
-- **Evidence:** When `ctx->daemon == NULL`, `run_loop` caps `poll` timeout at `next_reconnect_at` and runs `try_connect_daemon` (`socket` + `fcntl` + `connect` + `close`) every 5 seconds indefinitely (**720 UDS dial cycles/hour per wrapper** forever in standalone mode; and if `connect` succeeds while the handshake fails, logs a `WARN` every 5 s). Note that `STABILITY.md:213` and `docs/wire-protocol.md:275-277` currently document `1s → 2s → 4s → 5s` as a **stable** contract.
-- **Trade-off:** Raising the long-outage backoff cap (e.g. to 60 s after sustained absence) or watching the socket directory reduces standalone-mode wakeups and syscalls, at the cost of slower re-registration after a daemon starts and a documented-contract change.
-- **Classification:** **design** (owner decision required; touches documented contract in `STABILITY.md` and `docs/wire-protocol.md`).
+- **Where:** `wrapper/src/main.c:199-211` (`BACKOFF_INITIAL_MS=1000`, `BACKOFF_MAX_MS=5000`), `wrapper/src/main.c:751-761`.
+- **Symptom:** Constant-rate dialling when the daemon is absent.
+- **Evidence:** Once `bump_backoff` has reached `BACKOFF_MAX_MS`, `try_connect_daemon` (`socket` + `fcntl` + `connect` + `close`) runs every 5 seconds for the life of the wrapper (**720 UDS dial cycles/hour per wrapper**). Each success sends `hello` and `register`. The poll timeout is a different timer: it starts at 1000 ms and shrinks only when the reconnect remainder is shorter, so a 5 s cap does not make `poll` sleep for 5 s. `STABILITY.md:213` and `docs/wire-protocol.md:275-277` document `1s → 2s → 4s → 5s` with no retry ceiling as a **stable** contract. Standalone wrappers were not measured: none were running.
+- **Trade-off:** Raising the long-outage backoff cap, or watching the socket directory, reduces dials, at the cost of slower re-registration after a daemon starts and a change to that stable contract. It does not remove the 1 Hz `run_loop` wake.
+- **Classification:** **security** (owner decision required). The pass called this design. Intake marks it security because the schedule is the published wire reconnect contract, and every attempt speaks `hello` / `register`.
 
-### 6. Pre-handshake UDS connections in daemon have no read deadline or cap — **mechanical** (daemon)
+### 6. Pre-handshake UDS connections in daemon have no read deadline or cap — **security** (daemon)
 
 - **Where:** `daemon/internal/socket/server.go:353-415` (`startConn`, `serve`).
 - **Symptom:** Per-connection state (`*conn`, `32 KiB` `bufio.Reader`, `4 KiB` `bufio.Writer`, goroutine, FD, `s.conns[id]` entry) with no timeout or eviction if a local peer connects and never completes `hello` / `register`.
 - **Evidence:** `c.readEnvelope()` at lines `379` (`hello`) and `405` (`register`) sets no `SetReadDeadline` on `c.raw`, and `s.conns` has no entry bound. By contrast, the wrapper's `daemon_client.c:233,268` already enforces a 5 s deadline on `hello_ok` and `register_ok`. (Once registered, idle wrappers intentionally stay open indefinitely, so any deadline must be cleared before entering the operational read loop at line `463`.)
 - **Trade-off:** A local client that takes longer than the handshake deadline to send `hello` + `register` is disconnected and must reconnect.
-- **Classification:** **mechanical**.
+- **Classification:** **security** (owner review). The pass called this mechanical. Intake marks it security because `hello` and `register` are the daemon wire protocol, and a deadline disconnects a slow peer. That is protocol behaviour. The resource cost (an unbounded unregistered `conn`) is why it showed up on this lens.
 
 ### 7. Daemon retains full parsed `config.Config` structs (including `URL` query strings) for process lifetime — **security** (daemon)
 
@@ -124,43 +125,33 @@ The daemon itself is near-zero cost when no client is connected (`0` idle wakeup
 
 ---
 
-## Proposed targets (ratchet first)
+## Filed targets
 
-No targets were filed during this record-only pass. For intake review:
+Filed 2026-12-09 by intake. No product code changed.
 
-1. **[mechanical] Steady-state soak ratchet (`mcpbridge-daemon` + `mcpbridge` wrapper)** *(first target; all below depend on it)*
-   - **Desired state:** The repository has a standing steady-state soak check (wired into a slow gate target / detached `cv` job, not `make test`) that launches the release `mcpbridge-daemon` and `mcpbridge` (both stdio and HTTP modes) against a temporary socket and config directory, holds an idle session for a fixed window (at least 10 min for CPU/wakeups/FDs/footprint, plus a separate manual 4 h leak-slope target), and fails if CPU seconds/hr, idle wakeups/s, open FDs, or end-of-run footprint exceed the locked baseline plus measured spread.
-   - **Evidence:** Read-only mode could not build or run a side-by-side daemon or wrapper soak; establishing this ratchet locks the current daemon zero-client baseline (`0` idle wakeups/s, `<= 0.01 CPU-s/hr`, `<= 4 MiB` footprint, `11` FDs) and captures the first measured baseline for `mcpbridge` wrappers before optimizing Findings 1–6.
+- 🎯T61 mechanical ratchet. Depends on nothing. Locks the zero-client daemon quantities that did not move (0 idle wakeups/s, 11 numeric fds with nothing watched, footprint at or under 3,703,808 bytes). CPU-s/h is reported and is not a fail threshold: ten runs, including load, were not taken. Wrapper CPU, wakeups, footprint, and fds have no baseline. The four-hour slope has no sample. Both gaps are written into the acceptance.
+- 🎯T65 design, owner decision, depends on 🎯T61. Idle `monitor_run` wakes only for the death pipe or a child exit (from 20/s). Wrapper wakeups were not measured.
+- 🎯T63 design, owner decision, depends on 🎯T61. macOS watcher fds follow registered binaries, not directory entries.
+- 🎯T68 design, owner decision, depends on 🎯T61. An idle connected wrapper does not wake on the 1 s timer. Wrapper wakeups were not measured.
+- 🎯T64 mechanical, depends on 🎯T61. An empty `mcp_reader` keeps at most 64 KiB. Wrapper RSS was not measured.
+- 🎯T66 security, owner review. A connection that never finishes `hello` and `register` is closed. A registered wrapper keeps its connection. Reclassified from mechanical because this is the daemon wire protocol. Does not depend on 🎯T61.
+- 🎯T67 security, owner decision, depends on 🎯T61. Standalone reconnect dials fewer than 720 times an hour, and the docs match the code. Reclassified from design because the 5 s cap is the stable wire schedule. Standalone wrappers were not measured.
+- 🎯T62 security, owner review. After load, the daemon keeps config names only. Desired state only. Does not depend on 🎯T61.
 
-2. **[design] Zero idle wakeups in stdio `monitor_run`** *(depends on Target 1; owner decision required)*
-   - **Desired state:** An idle stdio-backed `mcpbridge` wrapper's `monitor_run` child produces `0` idle wakeups/s (from `20/s` on `master`), while still terminating and reaping the wrapped server promptly on wrapper `SIGKILL` and reporting normal server exit status.
-   - **Evidence:** `wrapper/src/transport_stdio.c:214-236` polls `death_rd` with a 50 ms timeout and calls `waitpid(..., WNOHANG)` 20 times/s forever while idle.
+🎯T35 and 🎯T60 were confirmed in source and were not refiled. The session-credential observation under Not findings stays an observation: the values are freed on stale, stop, and exit, and are not scrubbed before `free`.
 
-3. **[design] O(registered binaries) file descriptors in daemon watcher on macOS** *(depends on Target 1; owner decision required)*
-   - **Desired state:** Watching `K` registered binaries in shared directories (such as `/opt/homebrew/bin`) holds `O(K + watched dirs)` open FDs in `mcpbridge-daemon` rather than `O(total entries in watched dirs)`, and unrelated file changes in those directories do not wake `handleEvent` or rescan the directory.
-   - **Evidence:** `daemon/internal/watcher/watcher.go:219` calls `fsnotify.Watcher.Add(dir)`, which opens an `O_EVTONLY` FD per directory entry on macOS (`fsnotify@v1.9.0/backend_kqueue.go:569`); `/opt/homebrew/bin` has 2,128 entries on this host.
+## Intake corrections (2026-12-09)
 
-4. **[design] Zero idle wakeups in `mcpbridge` wrapper `run_loop`** *(depends on Target 1; owner decision required)*
-   - **Desired state:** An idle `mcpbridge` wrapper connected to the daemon produces `0` idle wakeups/s (from `1/s`), while still detecting upstream stdin EOF promptly on both anonymous pipes and named FIFOs.
-   - **Evidence:** `wrapper/src/main.c:636,677,690` wakes `poll` every 1000 ms to probe stdin non-blocking for FIFO EOF.
+Verified against the product sources at `1afc686` (this file's parent commit; `5f62c3b` adds the record only).
 
-5. **[mechanical] Reclaim `mcp_reader` buffer capacity after large messages drain** *(depends on Target 1)*
-   - **Desired state:** After a multi-megabyte line is popped and `mcp_reader` becomes empty (`head == len`), its backing buffer shrinks back to a bounded floor (e.g. `<= 64 KiB`) instead of pinning up to `4 MiB` per reader for the wrapper's lifetime.
-   - **Evidence:** `wrapper/src/mcp.c:786-830, 920-925` grows `r->buf` up to `4 MiB + 1` and resets indices on empty without shrinking.
-
-6. **[mechanical] Bound pre-handshake UDS connections in `mcpbridge-daemon`** *(depends on Target 1)*
-   - **Desired state:** A local UDS client that connects to `mcpbridge-daemon` and fails to complete `hello` and `register` within a bounded handshake deadline (matching the wrapper's 5 s handshake timeout) is closed and removed from `s.conns`, while registered idle wrappers remain connected without timeout.
-   - **Evidence:** `daemon/internal/socket/server.go:353-415` has no `SetReadDeadline` on pre-registration reads and no cap on `s.conns`.
-
-7. **[design] Adaptive standalone-mode daemon reconnect backoff** *(depends on Target 1; owner decision required)*
-   - **Desired state:** A `mcpbridge` wrapper running without `mcpbridge-daemon` backs off beyond 5 s during prolonged daemon absence (or reacts to socket creation) so standalone wrappers do not perform 720 UDS dial cycles/hour indefinitely. Requires updating the `BACKOFF_MAX_MS=5000` contract in `STABILITY.md` and `docs/wire-protocol.md`.
-   - **Evidence:** `wrapper/src/main.c:199-212, 751-761` caps reconnect backoff at `5000 ms` forever.
-
-8. **[security] Minimize long-lived config state held by `mcpbridge-daemon`** *(security; owner review)*
-   - **Desired state:** After startup config loading and validation, `mcpbridge-daemon` retains only the set of known config names needed by `lookup` and does not hold unused `URL`, `Command`, or `Args` fields in long-lived heap memory.
-   - **Evidence:** `daemon/cmd/mcpbridge-daemon/main.go:150-166` retains `cfgLoad.Configs` (`map[string]*config.Config`) in the `lookup` closure while only checking map key membership.
-
-*(No targets proposed for Finding 8: already covered by `T35` and `T60`.)*
+- The 20 Hz loop waits on `death_rd`, then `waitpid(WNOHANG)`. The 50 ms timeout is how a child exit is noticed. Confirmed at `wrapper/src/transport_stdio.c:214-236`.
+- The 1 Hz loop waits on stdin, the transport fd, and the daemon fd, with a 1000 ms timeout, then reads stdin whether or not `poll` reported it. Confirmed at `wrapper/src/main.c:636-698`. When the daemon is absent the timeout only shrinks. The record's sentence that `run_loop` caps `poll` at `next_reconnect_at` was wrong for a remainder of 1000 ms or more, including the steady 5 s cap.
+- `fsnotify@v1.9.0` opens one `O_EVTONLY` fd per directory entry, skipping sockets and fifos. `/opt/homebrew/bin` had 2,129 entries at intake (2,102 symlinks, 0 sockets, 0 fifos), so the open follows the symlink. The pass said 2,128 entries and ~2,140 fds. Intake's formula is 11 idle numeric fds plus 1 + 2,129. `~/.local/bin` was 90, not 89. `/usr/local/bin` stayed 66. The attached-wrapper fd count was not measured.
+- The daemon diff from `9d38988` to `1afc686` also adds `watcher_test.go` (158 lines). It is not in the installed binary. The eight-commit product gap is right.
+- `mcp_reader` growth and the empty-buffer non-shrink are as written. `dc->reader` is initialised at `daemon_client.c:170` with a 256 KiB cap; line 23 is the struct field.
+- `lookup` uses only map-key membership, and the closure retains the whole `config.Config`, including `URL`. Confirmed. Live config files were not opened.
+- Pre-handshake `readEnvelope` sets no deadline and `s.conns` has no cap. Confirmed. Classified security on intake.
+- 🎯T35's upstream-error path decrements `in_flight` without `inflight_remove`. 🎯T60's `stdio_send` drains stdout into `s->reader` while the child pipe is full. Both confirmed. Not refiled.
 
 ---
 
