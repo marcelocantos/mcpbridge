@@ -714,8 +714,8 @@ int mcp_msg_is_notification(const struct mcp_msg *m, const char *method) {
  *   - `overflow_pending` is set exactly when dropping has just ended
  *     and the caller has not yet observed the resulting TOO_LONG.
  *   - A popped line pointer points into buf[head_at_pop .. ] and
- *     remains valid until the next call that compacts (feed may
- *     compact; pop never does).
+ *     remains valid until the next call that shrinks or compacts
+ *     (an empty pop() may shrink; feed() may shrink, compact, or grow).
  */
 
 #define MCP_READER_INITIAL_CAP 4096u
@@ -763,6 +763,26 @@ static const char *last_newline(const char *p, size_t n) {
         }
     }
     return NULL;
+}
+
+/* Release excess high-water-mark capacity once the buffer is empty.
+ * Only called when no live bytes remain and no popped-line pointer is
+ * being returned to the caller. */
+static void reader_maybe_shrink(struct mcp_reader *r) {
+    if (r->head != r->len || r->cap <= MCP_READER_SHRINK_CAP) {
+        return;
+    }
+    char *fresh = malloc(MCP_READER_SHRINK_CAP);
+    if (fresh == NULL) {
+        /* Shrinking is an optimisation; keep the existing buffer on
+         * allocation failure rather than aborting. */
+        return;
+    }
+    free(r->buf);
+    r->buf  = fresh;
+    r->cap  = MCP_READER_SHRINK_CAP;
+    r->head = 0;
+    r->len  = 0;
 }
 
 /* Compact the buffer: slide live bytes down to offset 0. Invalidates
@@ -858,6 +878,10 @@ void mcp_reader_feed(struct mcp_reader *r, const char *bytes, size_t n) {
             ? ((size_t)((const char *)nlp - bytes) + 1)
             : n;
 
+        if (reader_live(r) == 0 && chunk <= MCP_READER_SHRINK_CAP) {
+            reader_maybe_shrink(r);
+        }
+
         if (!reader_reserve(r, chunk)) {
             /* This line is too long. Discard only the in-progress
              * tail from the buffer — any complete lines ahead of it
@@ -925,6 +949,12 @@ int mcp_reader_pop(struct mcp_reader *r, const char **line, size_t *len) {
             }
             return MCP_READER_OK;
         }
+    } else {
+        /* Reader is empty and no line pointer is being returned, so
+         * any previously popped line has been consumed. Drop excess
+         * high-water-mark capacity back to the shrink ceiling. */
+        r->head = r->len = 0;
+        reader_maybe_shrink(r);
     }
 
     if (r->overflow_pending) {

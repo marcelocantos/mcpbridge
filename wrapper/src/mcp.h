@@ -30,6 +30,10 @@
  * a malicious or broken child cannot exhaust memory). */
 #define MCP_LINE_MAX_DEFAULT (4u * 1024u * 1024u)
 
+/* Backing-buffer capacity ceiling retained by an empty mcp_reader
+ * after draining a large line (64 KiB). */
+#define MCP_READER_SHRINK_CAP (64u * 1024u)
+
 /* ---------- Envelope classification ---------- */
 
 enum mcp_kind {
@@ -121,7 +125,8 @@ int mcp_msg_is_notification(const struct mcp_msg *m, const char *method);
  *
  * The reader uses a head/tail offset pair rather than compacting on
  * every pop, which lets popped line pointers remain valid until the
- * next *feed* (the only operation that may trigger compaction). */
+ * next *pop* or *feed* (when the reader may shrink an empty buffer or
+ * compact/grow). */
 struct mcp_reader {
     char   *buf;
     size_t  cap;
@@ -146,8 +151,7 @@ void mcp_reader_feed(struct mcp_reader *r, const char *bytes, size_t n);
 
 /* Pop one complete line from the reader. The returned pointer points
  * into the reader's internal buffer and is only valid until the next
- * feed() call that triggers compaction or growth — in practice,
- * consume the pointer before the next feed.
+ * pop() or feed() call — consume the pointer before calling either.
  *
  * Returns one of:
  *   MCP_READER_OK         — line and len populated, advance and retry

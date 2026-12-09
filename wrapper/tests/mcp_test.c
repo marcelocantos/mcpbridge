@@ -601,6 +601,258 @@ static void test_reader_growth(void) {
     mcp_reader_free(&r);
 }
 
+static void test_reader_shrinks_when_drained(void) {
+    const size_t shrink_limit = 64u * 1024u;
+
+    /* 1. Default 4 MiB cap (up_reader and stdio transport reader). */
+    struct mcp_reader r;
+    mcp_reader_init(&r, 0);
+
+    size_t n = MCP_LINE_MAX_DEFAULT;
+    char *payload = malloc(n + 1);
+    CHECK(payload != NULL, "4 MiB payload alloc");
+    if (payload == NULL) {
+        mcp_reader_free(&r);
+        return;
+    }
+    memset(payload, 'a', n);
+    payload[0]     = '{';
+    payload[n - 1] = '}';
+    payload[n]     = '\n';
+
+    mcp_reader_feed(&r, payload, n + 1);
+    CHECK(r.cap > shrink_limit, "reader grew above 64 KiB for 4 MiB line");
+
+    const char *line = NULL;
+    size_t len = 0;
+    int rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK, "4 MiB line pops");
+    CHECK(len == n && memcmp(line, payload, n) == 0,
+          "4 MiB line contents remain valid after pop");
+
+    /* Drain the reader — no buffered bytes remain. */
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "reader is drained");
+    CHECK(r.buf != NULL, "backing buffer still allocated after shrink");
+    CHECK(r.head == 0 && r.len == 0, "indices reset after shrink");
+    CHECK(r.cap <= shrink_limit,
+          "4 MiB reader shrinks to at most 64 KiB when drained");
+
+    /* Small line works cleanly after shrink and keeps capacity bounded. */
+    mcp_reader_feed(&r, "small\n", 6);
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK, "small line after shrink pops");
+    CHECK(len == 5 && memcmp(line, "small", 5) == 0, "small line matches");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "drained after small line");
+    CHECK(r.cap <= shrink_limit, "capacity stays <= 64 KiB after small line");
+
+    /* Line cap itself is unchanged: a second 4 MiB line still fits and
+     * shrinks again once drained. */
+    mcp_reader_feed(&r, payload, n + 1);
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK, "second 4 MiB line pops");
+    CHECK(len == n && line[0] == '{' && line[n - 1] == '}',
+          "second 4 MiB line intact");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "drained after second 4 MiB line");
+    CHECK(r.cap <= shrink_limit,
+          "capacity shrinks to <= 64 KiB after second 4 MiB line");
+
+    mcp_reader_free(&r);
+
+    /* 2. Daemon-client 256 KiB cap follows the same shrink rule. */
+    struct mcp_reader dc_r;
+    mcp_reader_init(&dc_r, 256u * 1024u);
+
+    size_t dn = 200u * 1024u;
+    payload[dn] = '\n';
+    mcp_reader_feed(&dc_r, payload, dn + 1);
+    CHECK(dc_r.cap > shrink_limit,
+          "256 KiB reader grew above 64 KiB for 200 KiB line");
+
+    rc = mcp_reader_pop(&dc_r, &line, &len);
+    CHECK(rc == MCP_READER_OK, "200 KiB line pops");
+    CHECK(len == dn && memcmp(line, payload, dn) == 0,
+          "200 KiB line contents match");
+
+    rc = mcp_reader_pop(&dc_r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "256 KiB reader drained");
+    CHECK(dc_r.cap <= shrink_limit,
+          "256 KiB reader shrinks to at most 64 KiB when drained");
+
+    free(payload);
+    mcp_reader_free(&dc_r);
+}
+
+static void test_reader_shrinks_after_partial_and_overflow(void) {
+    const size_t shrink_limit = 64u * 1024u;
+
+    /* Large line followed by a partial tail: must preserve the tail
+     * until it finishes, then shrink once completely drained. */
+    struct mcp_reader r;
+    mcp_reader_init(&r, 0);
+
+    size_t n = 200u * 1024u;
+    char *chunk = malloc(n + 5);
+    CHECK(chunk != NULL, "chunk alloc");
+    if (chunk == NULL) {
+        mcp_reader_free(&r);
+        return;
+    }
+    memset(chunk, 'b', n);
+    chunk[n] = '\n';
+    memcpy(chunk + n + 1, "tail", 4);
+
+    mcp_reader_feed(&r, chunk, n + 5);
+
+    const char *line = NULL;
+    size_t len = 0;
+    int rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == n, "large line before partial pops");
+    CHECK(memcmp(line, chunk, n) == 0, "large line before partial intact");
+
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "partial tail not ready yet");
+
+    mcp_reader_feed(&r, "\n", 1);
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK, "partial tail completes and pops");
+    CHECK(len == 4 && memcmp(line, "tail", 4) == 0, "tail content preserved");
+
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "empty after tail popped");
+    CHECK(r.cap <= shrink_limit, "reader shrinks once tail is also drained");
+
+    free(chunk);
+
+    /* Growth followed by overflow: once TOO_LONG is popped the buffer
+     * is empty and must also shrink. */
+    size_t half = 2u * 1024u * 1024u;
+    char *big = malloc(half + 2);
+    CHECK(big != NULL, "overflow alloc");
+    if (big != NULL) {
+        memset(big, 'z', half + 1);
+        mcp_reader_feed(&r, big, half); /* grows past 64 KiB, no newline */
+        CHECK(r.cap > shrink_limit, "grew during large partial line");
+        big[half + 1] = '\n';
+        /* Total line is 4 MiB + 1 bytes (> MCP_LINE_MAX_DEFAULT), so this
+         * triggers overflow and clears the in-progress buffer. */
+        mcp_reader_feed(&r, big, half + 2);
+        rc = mcp_reader_pop(&r, &line, &len);
+        CHECK(rc == MCP_READER_TOO_LONG, "overflow reported");
+        CHECK(r.cap <= shrink_limit,
+              "reader shrinks to <= 64 KiB after overflow");
+        free(big);
+    }
+
+    mcp_reader_free(&r);
+}
+
+/* The feed() shrink path: the last pop returned a line (so the buffer
+ * is logically empty with no second pop to shrink it), and the next
+ * event is a feed. Also a partial line that straddles the shrink. */
+static void test_reader_shrinks_in_feed_and_keeps_partial(void) {
+    const size_t shrink_limit = MCP_READER_SHRINK_CAP;
+    struct mcp_reader r;
+    mcp_reader_init(&r, 0);
+
+    size_t n = 300u * 1024u;
+    char *big = malloc(n + 1);
+    CHECK(big != NULL, "big alloc");
+    if (big == NULL) {
+        mcp_reader_free(&r);
+        return;
+    }
+    memset(big, 'q', n);
+    big[n] = '\n';
+    mcp_reader_feed(&r, big, n + 1);
+    CHECK(r.cap > shrink_limit, "grew above 64 KiB");
+
+    const char *line = NULL;
+    size_t len = 0;
+    int rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == n, "big line pops");
+    CHECK(r.cap > shrink_limit, "no shrink while the popped line is live");
+    /* Line is consumed here; no second pop before the next feed. */
+
+    mcp_reader_feed(&r, "abc", 3); /* partial: no newline */
+    CHECK(r.cap <= shrink_limit, "feed of an empty reader shrinks it");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "partial line is not poppable");
+    mcp_reader_feed(&r, "def\nxyz\n", 8); /* completes it, then a second */
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == 6 && memcmp(line, "abcdef", 6) == 0,
+          "partial line straddling the shrink is intact");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == 3 && memcmp(line, "xyz", 3) == 0,
+          "following line intact");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "drained");
+
+    /* A feed chunk larger than 64 KiB into an empty big reader must
+     * still be accepted whole (the shrink is skipped, not the line). */
+    mcp_reader_feed(&r, big, n + 1);
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == n && line[0] == 'q' &&
+          line[n - 1] == 'q', "large line after shrink intact");
+    free(big);
+    mcp_reader_free(&r);
+}
+
+/* Off-by-one at exactly 64 KiB: a reader whose capacity is 64 KiB is
+ * left alone (same buffer), one that needed a byte more is shrunk. */
+static void test_reader_shrink_boundary(void) {
+    const size_t lim = MCP_READER_SHRINK_CAP;
+    char *buf = malloc(lim + 2);
+    CHECK(buf != NULL, "boundary alloc");
+    if (buf == NULL) return;
+    memset(buf, 'k', lim + 2);
+
+    /* Line of lim-1 bytes + '\n' needs exactly lim bytes: cap == lim. */
+    struct mcp_reader r;
+    mcp_reader_init(&r, 0);
+    buf[lim - 1] = '\n';
+    mcp_reader_feed(&r, buf, lim);
+    CHECK(r.cap == lim, "line needing exactly 64 KiB gives cap == 64 KiB");
+    const char *line = NULL;
+    size_t len = 0;
+    int rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == lim - 1, "64 KiB - 1 line pops");
+    const char *before = r.buf;
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "drained at 64 KiB");
+    CHECK(r.cap == lim && r.buf == before,
+          "cap == 64 KiB is not reallocated (no churn)");
+    mcp_reader_free(&r);
+
+    /* Line of lim bytes + '\n' needs lim+1: cap doubles past lim. */
+    mcp_reader_init(&r, 0);
+    buf[lim - 1] = 'k';
+    buf[lim]     = '\n';
+    mcp_reader_feed(&r, buf, lim + 1);
+    CHECK(r.cap > lim, "line needing 64 KiB + 1 grows past 64 KiB");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == lim, "64 KiB line pops");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "drained above 64 KiB");
+    CHECK(r.cap == lim, "cap 64 KiB + n shrinks to exactly 64 KiB");
+    mcp_reader_free(&r);
+
+    /* A cap below the limit is never touched. */
+    mcp_reader_init(&r, 0);
+    mcp_reader_feed(&r, "hi\n", 3);
+    before = r.buf;
+    size_t cap_before = r.cap;
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_OK && len == 2, "small pops");
+    rc = mcp_reader_pop(&r, &line, &len);
+    CHECK(rc == MCP_READER_EMPTY, "small drained");
+    CHECK(r.cap == cap_before && r.buf == before, "small reader untouched");
+    mcp_reader_free(&r);
+    free(buf);
+}
+
 /* ---------- mcp_build_list_changed ---------- */
 
 static void check_list_changed_kind(const char *kind, const char *expected_method) {
@@ -651,8 +903,17 @@ static void test_build_error_response_no_data(void) {
     CHECK(m.is_error, "is error envelope");
     mcp_msg_free(&m);
 
-    /* No "data" field should appear. */
-    CHECK(strstr(buf, "\"data\"") == NULL, "no data field when NULL passed");
+    /* No "data" field should appear. buf is not NUL-terminated (it ends
+     * at the newline), so search a terminated copy: strstr over buf
+     * itself reads one byte past the allocation (ASan). */
+    char *z = malloc(len + 1);
+    CHECK(z != NULL, "terminated copy alloc");
+    if (z != NULL) {
+        memcpy(z, buf, len);
+        z[len] = '\0';
+        CHECK(strstr(z, "\"data\"") == NULL, "no data field when NULL passed");
+        free(z);
+    }
     free(buf);
 }
 
@@ -750,6 +1011,10 @@ int main(void) {
     test_reader_overflow_preserves_prior_line();
     test_reader_max_length_exact();
     test_reader_growth();
+    test_reader_shrinks_when_drained();
+    test_reader_shrinks_after_partial_and_overflow();
+    test_reader_shrinks_in_feed_and_keeps_partial();
+    test_reader_shrink_boundary();
     test_build_list_changed();
     test_build_error_response_no_data();
     test_build_error_response_with_data();
