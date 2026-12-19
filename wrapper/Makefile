@@ -177,4 +177,6 @@ clean:
 
 install: $(BIN)
 	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
+	@tmp=$$(mktemp $(DESTDIR)$(PREFIX)/bin/.$(BIN).XXXXXX); \
+	cp $(BIN) "$$tmp"; chmod 755 "$$tmp"; \
+	mv -f "$$tmp" $(DESTDIR)$(PREFIX)/bin/$(BIN)

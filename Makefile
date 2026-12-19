@@ -17,8 +17,10 @@ wrapper:
 	$(MAKE) -C wrapper VERSION=$(VERSION)
 
 daemon: daemon/cmd/mcpbridge-daemon/help_agent.md
-	cd daemon && go build -ldflags "-X main.Version=$(VERSION)" -o mcpbridge-daemon ./cmd/mcpbridge-daemon
-	@if [ "$$(uname -s)" = Darwin ]; then scripts/sign.sh com.marcelocantos.mcpbridge-daemon daemon/mcpbridge-daemon; fi
+	@tmp=$$(mktemp "$(CURDIR)/daemon/.mcpbridge-daemon.XXXXXX"); \
+	cd daemon && go build -ldflags "-X main.Version=$(VERSION)" -o "$$tmp" ./cmd/mcpbridge-daemon; \
+	if [ "$$(uname -s)" = Darwin ]; then "$(CURDIR)/scripts/sign.sh" com.marcelocantos.mcpbridge-daemon "$$tmp"; fi; \
+	mv -f "$$tmp" "$(CURDIR)/daemon/mcpbridge-daemon"
 
 # daemon/cmd/mcpbridge-daemon/main.go embeds agents-guide.md via
 # //go:embed help_agent.md. The embed directive can only see files
@@ -57,7 +59,9 @@ wrapper-install: wrapper
 
 daemon-install: daemon
 	install -d $(DESTDIR)$(PREFIX)/bin
-	install -m 0755 daemon/mcpbridge-daemon $(DESTDIR)$(PREFIX)/bin/mcpbridge-daemon
+	@tmp=$$(mktemp $(DESTDIR)$(PREFIX)/bin/.mcpbridge-daemon.XXXXXX); \
+	cp daemon/mcpbridge-daemon "$$tmp"; chmod 755 "$$tmp"; \
+	mv -f "$$tmp" $(DESTDIR)$(PREFIX)/bin/mcpbridge-daemon
 
 # Standing-invariants hook for `bullseye_convergence` / /cv.
 # Exit 0 = all invariants green; non-zero = at least one violation.
