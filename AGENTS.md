@@ -11,9 +11,10 @@
   designated requirement stable across rebuilds, so macOS privacy grants
   survive. Do not invent other identifiers; a new binary gets its own
   `sign.sh` call in the build.
-- A missing identity or a signing failure leaves the binary ad hoc and says so;
-  it never fails the build. `SIGN_IDENTITY` overrides the identity (use a bogus
-  name to exercise the failure path).
+- A missing Developer ID leaves the binary ad hoc and does not fail the build.
+  A Keychain lookup error or a codesign error fails the build and leaves the
+  previous binary in place. `SIGN_IDENTITY` overrides the identity; a name that
+  is not in the Keychain is absence, not a signing error.
 - Release tarballs are built in GitHub Actions (`.github/workflows/release.yml`),
   which has no certificate, so released binaries are not Developer ID signed.
   Open item.

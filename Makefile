@@ -21,8 +21,11 @@ daemon: daemon/cmd/mcpbridge-daemon/help_agent.md
 	tmp=$$(mktemp "$(CURDIR)/daemon/.mcpbridge-daemon.XXXXXX"); \
 	trap 'rm -f "$$tmp"' EXIT; \
 	( cd daemon && go build -ldflags "-X main.Version=$(VERSION)" -o "$$tmp" ./cmd/mcpbridge-daemon ) && \
-	if [ "$$(uname -s)" = Darwin ]; then "$(CURDIR)/scripts/sign.sh" com.marcelocantos.mcpbridge-daemon "$$tmp"; fi && \
-	"$(CURDIR)/scripts/atomic-install.sh" "$$tmp" "$(CURDIR)/daemon/mcpbridge-daemon"
+	if [ "$$(uname -s)" = Darwin ]; then \
+		SIGN_ID=com.marcelocantos.mcpbridge-daemon "$(CURDIR)/scripts/atomic-install.sh" "$$tmp" "$(CURDIR)/daemon/mcpbridge-daemon" --sign "$(CURDIR)/scripts/sign.sh"; \
+	else \
+		"$(CURDIR)/scripts/atomic-install.sh" "$$tmp" "$(CURDIR)/daemon/mcpbridge-daemon"; \
+	fi
 
 # daemon/cmd/mcpbridge-daemon/main.go embeds agents-guide.md via
 # //go:embed help_agent.md. The embed directive can only see files

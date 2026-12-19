@@ -69,8 +69,11 @@ $(BIN): $(MAIN_OBJS)
 	tmp=$$(mktemp "$(CURDIR)/.$(BIN).XXXXXX"); \
 	trap 'rm -f "$$tmp"' EXIT; \
 	$(CC) $(CFLAGS) $(LDFLAGS) -o "$$tmp" $(MAIN_OBJS) && \
-	if [ "$(UNAME_S)" = Darwin ]; then "$(CURDIR)/../scripts/sign.sh" com.marcelocantos.mcpbridge "$$tmp"; fi && \
-	"$(CURDIR)/../scripts/atomic-install.sh" "$$tmp" "$(CURDIR)/$(BIN)"
+	if [ "$(UNAME_S)" = Darwin ]; then \
+		SIGN_ID=com.marcelocantos.mcpbridge "$(CURDIR)/../scripts/atomic-install.sh" "$$tmp" "$(CURDIR)/$(BIN)" --sign "$(CURDIR)/../scripts/sign.sh"; \
+	else \
+		"$(CURDIR)/../scripts/atomic-install.sh" "$$tmp" "$(CURDIR)/$(BIN)"; \
+	fi
 
 # Generic .c -> .o rule, scoped to our source dirs.
 src/%.o: src/%.c
