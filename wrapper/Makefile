@@ -65,8 +65,12 @@ TEST_BINS  = tests/smoke_test tests/mcp_test tests/fsm_test \
 all: $(BIN)
 
 $(BIN): $(MAIN_OBJS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(MAIN_OBJS)
-	@if [ "$(UNAME_S)" = Darwin ]; then ../scripts/sign.sh com.marcelocantos.mcpbridge $@; fi
+	@set -eu; \
+	tmp=$$(mktemp "$(CURDIR)/.$(BIN).XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS) $(LDFLAGS) -o "$$tmp" $(MAIN_OBJS) && \
+	if [ "$(UNAME_S)" = Darwin ]; then "$(CURDIR)/../scripts/sign.sh" com.marcelocantos.mcpbridge "$$tmp"; fi && \
+	"$(CURDIR)/../scripts/atomic-install.sh" "$$tmp" "$(CURDIR)/$(BIN)"
 
 # Generic .c -> .o rule, scoped to our source dirs.
 src/%.o: src/%.c
@@ -177,6 +181,4 @@ clean:
 
 install: $(BIN)
 	install -d $(DESTDIR)$(PREFIX)/bin
-	@tmp=$$(mktemp $(DESTDIR)$(PREFIX)/bin/.$(BIN).XXXXXX); \
-	cp $(BIN) "$$tmp"; chmod 755 "$$tmp"; \
-	mv -f "$$tmp" $(DESTDIR)$(PREFIX)/bin/$(BIN)
+	@"$(CURDIR)/../scripts/atomic-install.sh" "$(CURDIR)/$(BIN)" "$(DESTDIR)$(PREFIX)/bin/$(BIN)"
