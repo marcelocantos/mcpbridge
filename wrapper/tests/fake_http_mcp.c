@@ -22,6 +22,13 @@
  *                phrase, a response header and the body, the way a
  *                careless upstream does; the wrapper must not pass any
  *                of it on.
+ *   --stale-method M
+ *                answer HTTP 404 to every request for method M that
+ *                carries a session id, whatever the id: a backend that
+ *                accepts initialize and then never honours the session.
+ *   --truncate-method M
+ *                answer method M with an event stream that delivers
+ *                the result and is then cut before the final chunk.
  *   -v           verbose (stderr).
  *
  * After `listen` succeeds, the bound port is printed to stdout so a
@@ -63,6 +70,15 @@ static char fail_5xx_method[64] = "";
  * with a non-JSON body. The wrapper must fail that request and keep
  * the session (🎯T52). */
 static char garbage_method[64] = "";
+
+/* When set (via --stale-method), that method is answered 404 whenever
+ * the request carries a session id, even the current one. The wrapper
+ * must stop re-initialising after one replay. */
+static char stale_method[64] = "";
+
+/* When set (via --truncate-method), that method's event stream carries
+ * the result and then ends without the terminating chunk. */
+static char truncate_method[64] = "";
 
 /* When set (via --require-header NAME=VALUE), a request without that
  * exact header is answered 401 Unauthorized. */
@@ -270,7 +286,8 @@ static void write_sse_chunk(int cfd, const char *json_body) {
     free(frame);
 }
 
-static void send_sse_response(int cfd, const char *method, cJSON *req_id) {
+static void send_sse_response(int cfd, const char *method, cJSON *req_id,
+                              int truncate) {
     const char hdr[] =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
@@ -308,8 +325,10 @@ static void send_sse_response(int cfd, const char *method, cJSON *req_id) {
     free(body);
     cJSON_Delete(resp);
 
-    /* Terminator. */
-    write_all(cfd, "0\r\n\r\n", 5);
+    /* Terminator, unless the stream is to look cut short. */
+    if (!truncate) {
+        write_all(cfd, "0\r\n\r\n", 5);
+    }
 }
 
 /* ---------------- connection handler ---------------- */
@@ -414,6 +433,18 @@ static void serve_one(int cfd) {
         return;
     }
 
+    if (stale_method[0] != '\0' && strcmp(method, stale_method) == 0
+     && incoming_sid[0] != '\0') {
+        logv("response: 404 (forced for method %s)", method);
+        const char hdr[] = "HTTP/1.1 404 Not Found\r\n"
+                           "Content-Length: 0\r\n"
+                           "Connection: close\r\n"
+                           "\r\n";
+        write_all(cfd, hdr, sizeof(hdr) - 1);
+        cJSON_Delete(parsed);
+        return;
+    }
+
     /* Reject any non-initialize request whose session id doesn't
      * match the current one. This is the canonical session-loss
      * shape — what mcp-go's session middleware does after a restart.
@@ -455,8 +486,10 @@ static void serve_one(int cfd) {
                                 "Content-Length: 0\r\n\r\n";
         write_all(cfd, accepted, sizeof(accepted) - 1);
     } else {
-        logv("response: %s (200 SSE)", method);
-        send_sse_response(cfd, method, id_node);
+        int truncate = truncate_method[0] != '\0'
+                    && strcmp(method, truncate_method) == 0;
+        logv("response: %s (200 SSE%s)", method, truncate ? ", truncated" : "");
+        send_sse_response(cfd, method, id_node, truncate);
     }
 
     cJSON_Delete(parsed);
@@ -498,6 +531,15 @@ int main(int argc, char **argv) {
             snprintf(require_name, sizeof(require_name), "%.*s",
                      (int)(eq - spec), spec);
             snprintf(require_value, sizeof(require_value), "%s", eq + 1);
+            continue;
+        }
+        if (strcmp(argv[i], "--stale-method") == 0 && i + 1 < argc) {
+            snprintf(stale_method, sizeof(stale_method), "%s", argv[++i]);
+            continue;
+        }
+        if (strcmp(argv[i], "--truncate-method") == 0 && i + 1 < argc) {
+            snprintf(truncate_method, sizeof(truncate_method), "%s",
+                     argv[++i]);
             continue;
         }
         if (strcmp(argv[i], "--garbage-method") == 0 && i + 1 < argc) {

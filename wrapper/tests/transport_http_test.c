@@ -1325,6 +1325,64 @@ static void test_sse_event_flushed_at_eof(void) {
     }
 }
 
+/* An event stream cut before its final chunk gives the POST one
+ * outcome. With the answer already delivered: success, and the answer.
+ * Without it: failure, and none of the events it carried. The failure
+ * used to leave its events queued, so the caller answered the request
+ * with an error and then forwarded the real result too. */
+static void test_truncated_stream_has_one_outcome(void) {
+    static const char *const events[] = {
+        "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"x\":\"REAL\"}}\n\n",
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
+        "data: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\n\n",
+    };
+    for (int i = 0; i < 2; i++) {
+        char resp[512];
+        int n = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%zx\r\n%s\r\n",   /* one chunk, no terminating 0-chunk */
+            strlen(events[i]), events[i]);
+        CHECK(n > 0 && (size_t)n < sizeof(resp), "response fits");
+        int port = start_fixed_response(resp);
+        CHECK(port > 0, "truncating peer started");
+        if (port <= 0) {
+            return;
+        }
+        char url[64];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+        struct transport *t = transport_http_new(url);
+        transport_http_set_call_timeout(t, 1000);
+        CHECK(transport_start(t) == 0, "start");
+        const char call[] =
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"}\n";
+        errno = 0;
+        int rc = transport_send(t, call, sizeof(call) - 1);
+        int saved = errno;
+        struct one_msg got = {0};
+        transport_pump(t, capture_one, &got);
+        if (i == 0) {
+            CHECK(rc == 0, "the answer arrived: the send succeeds");
+            CHECK(got.count == 1, "and the answer is delivered once");
+            int real = 0;
+            if (got.len < sizeof(got.buf)) {
+                got.buf[got.len] = '\0';
+                real = strstr(got.buf, "REAL") != NULL;
+            }
+            CHECK(real, "it is the real result");
+        } else {
+            CHECK(rc != 0 && saved == ECONNABORTED,
+                  "no answer for this id: the send fails");
+            CHECK(got.count == 0,
+                  "and nothing the failed stream carried is delivered");
+        }
+        transport_destroy(t);
+    }
+}
+
 /* True when hdr[0, hdr_end) has an MCP-Session-Id whose value is
  * exactly `want`, ending at the header's CRLF. */
 static int session_header_is(const char *hdr, size_t hdr_end, const char *want) {
@@ -2308,6 +2366,7 @@ int main(void) {
     test_bad_url();
     test_empty_202_fails_the_request();
     test_sse_event_flushed_at_eof();
+    test_truncated_stream_has_one_outcome();
     test_long_session_id_is_not_truncated();
     test_session_id_is_not_logged();
     test_session_id_outside_visible_ascii_is_rejected();

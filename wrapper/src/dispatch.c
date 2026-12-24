@@ -21,7 +21,16 @@ struct queued_msg {
     struct queued_msg *next;
     char              *bytes;  /* owned; raw message body, no newline */
     size_t             len;
+    int                stale_sends;  /* sends the backend refused as stale */
 };
+
+/* The one bound on retries. A message is put back on the queue after a
+ * send only by the STALE branch of route_upstream, and only while its
+ * count of stale sends is below this. So one message costs at most
+ * this many reloads, whatever the backend answers: a backend that
+ * accepts initialize and then rejects every request as stale used to
+ * be re-initialised and re-sent to without end. */
+#define MAX_STALE_REPLAYS 1
 
 /* One request forwarded to the child and not yet answered. We keep
  * the id, not just a count, because a backend that goes away owes the
@@ -92,12 +101,14 @@ static int send_raw_with_newline(const struct dispatch_sink *sink,
     return rc;
 }
 
-static void enqueue(struct dispatch *d, const void *bytes, size_t n) {
+static void enqueue(struct dispatch *d, const void *bytes, size_t n,
+                    int stale_sends) {
     struct queued_msg *q = xmalloc(sizeof(*q));
     q->next  = NULL;
     q->bytes = xmalloc(n);
     memcpy(q->bytes, bytes, n);
     q->len   = n;
+    q->stale_sends = stale_sends;
     if (d->queue_tail == NULL) {
         d->queue_head = q;
     } else {
@@ -395,8 +406,13 @@ static int is_handshake_message(const struct mcp_msg *m) {
  * each queued message when the backend comes back, so a queued request
  * is tracked, and answered when its send fails, exactly like a fresh
  * one. (The drain used to ignore the send result: a queued request
- * whose replay was refused was never answered at all.) */
-static void route_upstream(struct dispatch *d, const struct mcp_msg *m) {
+ * whose replay was refused was never answered at all.)
+ *
+ * `stale_sends` is how many times this message has already been sent
+ * and refused as stale: 0 for a fresh message, the queue entry's count
+ * for a drained one. */
+static void route_upstream(struct dispatch *d, const struct mcp_msg *m,
+                           int stale_sends) {
     if (d->fsm->state != FSM_RUNNING && !is_handshake_message(m)) {
         /* Queue for the next drain. Responses from the agent (to a
          * request the child issued, e.g. sampling) are queued too and
@@ -404,7 +420,7 @@ static void route_upstream(struct dispatch *d, const struct mcp_msg *m) {
         log_debug("dispatch: queuing upstream message (state %s, method=%s)",
                   fsm_state_name(d->fsm->state),
                   m->method != NULL ? m->method : "(none)");
-        enqueue(d, m->raw, m->raw_len);
+        enqueue(d, m->raw, m->raw_len, stale_sends);
         return;
     }
 
@@ -468,6 +484,27 @@ static void route_upstream(struct dispatch *d, const struct mcp_msg *m) {
          * the 4xx means "not processed", and silently retrying writes
          * violates at-most-once delivery for tool calls. */
         int replay = !is_request || is_replay_safe_method(m->method);
+        if (replay && stale_sends >= MAX_STALE_REPLAYS) {
+            /* Already replayed after a re-initialise, and refused as
+             * stale again. Another reload would only repeat this, so
+             * the message ends here: one answer, no reload. The next
+             * fresh message from the agent may try a reload of its
+             * own. */
+            if (is_request) {
+                log_warn("upstream: session stale again after re-init; "
+                         "answering %s with an error, not reloading again",
+                         m->method != NULL ? m->method : "(request)");
+                answer_with_error(d, &m->id, -32002,
+                                  "mcpbridge: upstream rejected the session "
+                                  "again after re-initialising; please retry",
+                                  NULL);
+            } else {
+                log_warn("dispatch: dropped %s notification (session stale "
+                         "again after re-init)",
+                         m->method != NULL ? m->method : "(unknown)");
+            }
+            return;
+        }
         if (replay) {
             log_info("upstream: cycling — session stale; queuing %s "
                      "for replay after re-init",
@@ -477,7 +514,7 @@ static void route_upstream(struct dispatch *d, const struct mcp_msg *m) {
                  * lists it again when it is re-sent. */
                 inflight_remove(d, &m->id);
             }
-            enqueue(d, m->raw, m->raw_len);
+            enqueue(d, m->raw, m->raw_len, stale_sends + 1);
         } else {
             log_info("upstream: cycling — session stale; surfacing "
                      "recoverable error for %s (not safe to replay)",
@@ -518,7 +555,7 @@ void dispatch_on_upstream(struct dispatch *d, const struct mcp_msg *m) {
                     m->raw, m->raw_len);
     }
 
-    route_upstream(d, m);
+    route_upstream(d, m, 0);
 }
 
 /* ---------- Child (child -> wrapper -> agent) ---------- */
@@ -651,7 +688,7 @@ static void drain_queue(struct dispatch *d) {
         struct queued_msg *next = q->next;
         struct mcp_msg m = {0};
         if (mcp_msg_parse(q->bytes, q->len, &m) == MCP_PARSE_OK) {
-            route_upstream(d, &m);
+            route_upstream(d, &m, q->stale_sends);
         } else {
             /* Cannot happen: only parsed messages are queued. */
             log_warn("dispatch: dropping an unparseable queued message");

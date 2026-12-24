@@ -272,7 +272,16 @@ if [ "$PORT_B2" != "$PORT_B" ]; then
     wait "$WRAPPER_PID_B" 2>/dev/null || true
     kill -TERM "$SERVER_PID_B" 2>/dev/null || true
 else
-    sleep 2
+    # Wait for the answer, not for a fixed time. The wrapper's connect
+    # retries back off 100 ms, 500 ms, 1 s, 2 s: when the restarted
+    # server misses the attempt at about 1.6 s, the next is at about
+    # 3.6 s, after a fixed 2 s sleep had already closed stdin. Bounded
+    # by the 10 s call timeout configured above.
+    i=0
+    while [ $i -lt 200 ] && ! grep -q '"id":3' "$WRAPPER_OUT_B"; do
+        i=$((i+1))
+        sleep 0.05
+    done
     exec 5>&-
     wait "$WRAPPER_PID_B" 2>/dev/null || true
 

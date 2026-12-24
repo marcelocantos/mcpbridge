@@ -1146,6 +1146,45 @@ static void test_drain_stale_requeues_in_order(void) {
     dispatch_free(d);
 }
 
+/* A backend that takes initialize and then rejects every request as
+ * stale must not be reloaded without end. A request is replayed once;
+ * its second stale send is answered -32002 with no further reload. A
+ * notification in the same position is dropped. */
+static void test_stale_replay_is_bounded(void) {
+    struct fsm f;
+    fsm_to_running(&f);
+    struct fake_sink_state st = {0};
+    struct dispatch_sink sink = sink_for(&st);
+    struct dispatch *d = dispatch_new(&f, &sink);
+
+    struct mcp_msg req = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/list\"}");
+    struct mcp_msg note = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}");
+    st.stale_returns_remaining = 1000;
+    dispatch_on_upstream(d, &req);
+    dispatch_on_upstream(d, &note);
+    mcp_msg_free(&req);
+    mcp_msg_free(&note);
+    CHECK(st.event_count == 2, "each first stale send asks for one reload");
+    CHECK(st.up_len == 0, "nothing answered yet");
+
+    /* Every later drain is stale too. Far more drains than a bounded
+     * dispatcher can use. */
+    for (int i = 0; i < 20; i++) {
+        dispatch_on_state_change(d, FSM_RUNNING);
+    }
+    CHECK(st.event_count == 2, "the replays ask for no further reload");
+    CHECK(count_up_lines(&st, "\"id\":81") == 1, "the request is answered exactly once");
+    st.up_buf[st.up_len] = '\0';
+    CHECK(strstr(st.up_buf, "-32002") != NULL, "with the recoverable error");
+    CHECK(st.stale_returns_remaining == 1000 - 4,
+          "each message was sent twice in all, then given up on");
+    CHECK(dispatch_in_flight(d) == 0, "nothing left in flight");
+    CHECK(st.child_len == 0, "nothing reached the backend");
+    dispatch_free(d);
+}
+
 /* A response that matches no outstanding request must not shrink the
  * count: the old floor-at-zero decrement let a stray response announce
  * IN_FLIGHT_ZERO while a real call was still outstanding. */
@@ -1218,6 +1257,7 @@ int main(void) {
     test_failed_send_is_answered_exactly_once();
     test_drained_request_is_tracked_and_answered();
     test_drain_stale_requeues_in_order();
+    test_stale_replay_is_bounded();
     test_unmatched_response_does_not_change_in_flight();
 
     if (fail_count > 0) {

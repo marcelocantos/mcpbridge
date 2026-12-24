@@ -815,6 +815,47 @@ static void msg_queue_clear(struct msg_queue *q) {
     q->head = q->tail = NULL;
 }
 
+/* Drop every message queued after `mark` (all of them when `mark` is
+ * NULL). `mark` is a tail captured earlier and still in the queue. */
+static void msg_queue_truncate(struct msg_queue *q, struct msg_node *mark) {
+    struct msg_node *node = (mark != NULL) ? mark->next : q->head;
+    while (node != NULL) {
+        struct msg_node *next = node->next;
+        free(node);
+        node = next;
+    }
+    if (mark != NULL) {
+        mark->next = NULL;
+    } else {
+        q->head = NULL;
+    }
+    q->tail = mark;
+}
+
+/* 1 when a message queued after `mark` is the JSON-RPC response to the
+ * request in `req_bytes`. */
+static int msg_queue_has_response_to(const struct msg_queue *q,
+                                     const struct msg_node *mark,
+                                     const void *req_bytes, size_t req_len) {
+    struct mcp_msg req = {0};
+    int found = 0;
+    if (req_bytes != NULL
+        && mcp_msg_parse((const char *)req_bytes, req_len, &req) == MCP_PARSE_OK
+        && req.kind == MCP_KIND_REQUEST) {
+        const struct msg_node *node = (mark != NULL) ? mark->next : q->head;
+        for (; node != NULL && !found; node = node->next) {
+            struct mcp_msg m = {0};
+            if (mcp_msg_parse(node->bytes, node->len, &m) == MCP_PARSE_OK
+                && m.kind == MCP_KIND_RESPONSE && mcp_id_eq(&m.id, &req.id)) {
+                found = 1;
+            }
+            mcp_msg_free(&m);
+        }
+    }
+    mcp_msg_free(&req);
+    return found;
+}
+
 /* =============================================================
  * transport_http: self and vtable
  * ============================================================= */
@@ -1395,6 +1436,9 @@ static int http_post_once(struct http_self *h,
     const char *initial     = hdr_buf + header_end;
     size_t      initial_len = buf_len - header_end;
 
+    /* Everything this POST queues comes after this node. */
+    struct msg_node *mark = h->queue.tail;
+
     int rc = read_response_body(fd, &resp, initial, initial_len, &body,
                                 deadline_ms);
     close(fd);
@@ -1407,6 +1451,33 @@ static int http_post_once(struct http_self *h,
                  || (body.is_sse && body.sse.overflow))) {
         rc    = -1;
         errno = EPROTO;
+    }
+
+    /* A POST has one outcome. An event stream can deliver events and
+     * then fail (dropped before the final chunk, read past the
+     * deadline, an oversized later event). Returning the failure with
+     * those events still queued gave the agent two answers: the
+     * synthesised error, then the real result.
+     *
+     * If the answer to this request already arrived whole, the
+     * request succeeded: deliver it and report success. The error
+     * would be false, and would invite the agent to repeat a tool
+     * call the backend has already carried out. Otherwise the request
+     * failed, and nothing it queued is delivered: the error is the one
+     * answer. */
+    if (rc != 0 && body.emitted > 0) {
+        int saved = errno;
+        if (msg_queue_has_response_to(&h->queue, mark, body_bytes, body_len)) {
+            log_warn("http: response stream failed after the answer "
+                     "arrived (%s); delivering the answer", strerror(saved));
+            rc = 0;
+        } else {
+            log_warn("http: response stream failed before the answer "
+                     "arrived; discarding %d message(s) it delivered",
+                     body.emitted);
+            msg_queue_truncate(&h->queue, mark);
+            errno = saved;
+        }
     }
 
     if (rc == 0 && !body.is_sse && body.json_len > 0) {

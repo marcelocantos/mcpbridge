@@ -225,6 +225,14 @@ otherwise hand the credential to the agent.
 
 A request the wrapper answers with an error is answered once. A
 refused call is not answered again when the backend is next reloaded.
+A response stream that breaks after the answer arrived delivers that
+answer and no error; one that breaks before it yields the error alone,
+and nothing else the stream carried.
+
+A request the upstream rejects as a lost session is replayed once,
+after one re-initialise, and only when its method is read-only. If the
+upstream rejects it again, the agent gets a `-32002` error and the
+wrapper does not re-initialise again for that request.
 
 ## Example configs
 
