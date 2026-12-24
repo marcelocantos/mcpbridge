@@ -20,15 +20,18 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 )
 
 // SchemaVersion is the config schema version this build understands.
@@ -71,6 +74,12 @@ type Config struct {
 	HeadersFromFile map[string]string `json:"headers_from_file,omitempty"`
 
 	Path string `json:"-"` // absolute path of the source file
+
+	// hasHeaderKeys records that "headers" or "headers_from_file" was
+	// present and not null, even as an empty object, so a stdio
+	// backend that carries one is refused the same way the wrapper
+	// refuses it.
+	hasHeaderKeys bool
 }
 
 // Backend reports which connection style this config declares.
@@ -105,6 +114,26 @@ func ParseBytes(path string, data []byte) (*Config, error) {
 		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
 	}
 	c.Path = path
+
+	// Shape checks shared with the wrapper's validator (config.c).
+	// Each closes a place where the two parsers answered differently
+	// for the same bytes; testdata/config-validation pins them.
+	if !stringBytesOK(data) {
+		return nil, fmt.Errorf("%s: a string holds a NUL escape or a raw control byte", path)
+	}
+	if key, err := firstDuplicateKey(data); err != nil {
+		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
+	} else if key != "" {
+		return nil, fmt.Errorf("%s: key %q appears more than once in one object", path, key)
+	}
+	var presence struct {
+		Headers         json.RawMessage `json:"headers"`
+		HeadersFromFile json.RawMessage `json:"headers_from_file"`
+	}
+	if err := json.Unmarshal(data, &presence); err != nil {
+		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
+	}
+	c.hasHeaderKeys = isPresent(presence.Headers) || isPresent(presence.HeadersFromFile)
 
 	if c.Schema == 0 {
 		return nil, fmt.Errorf("%s: missing required field \"schema\"", path)
@@ -144,7 +173,7 @@ func validateConnection(path string, c *Config) error {
 	}
 
 	if hasCmd {
-		if len(c.Headers) > 0 || len(c.HeadersFromFile) > 0 {
+		if c.hasHeaderKeys {
 			return fmt.Errorf("%s: \"headers\" and \"headers_from_file\" apply only to a \"url\" backend", path)
 		}
 		expanded, err := ExpandTilde(c.Command)
@@ -158,26 +187,21 @@ func validateConnection(path string, c *Config) error {
 	}
 
 	// hasURL case.
-	u, err := url.Parse(c.URL)
-	if err != nil {
-		return fmt.Errorf("%s: bad url %q: %w", path, c.URL, err)
-	}
-	if u.Scheme != "http" {
-		return fmt.Errorf("%s: url scheme must be http (got %q); https and remote hosts are out of scope for v1",
-			path, u.Scheme)
-	}
-	if !isLoopback(u.Hostname()) {
-		return fmt.Errorf("%s: url host must be loopback (localhost / 127.0.0.1 / ::1); got %q",
-			path, u.Hostname())
+	if err := validateURL(path, c.URL); err != nil {
+		return err
 	}
 	return validateHeaders(path, c)
 }
 
-// reservedHeaders are written by the wrapper itself.
+// reservedHeaders are written by the wrapper itself, or change how the
+// upstream frames and reads the request. Mirrors reserved_headers in
+// wrapper/src/config.c.
 var reservedHeaders = map[string]bool{
 	"host": true, "content-length": true, "content-type": true,
 	"accept": true, "connection": true, "transfer-encoding": true,
 	"mcp-session-id": true, "mcp-protocol-version": true,
+	"expect": true, "upgrade": true, "te": true, "trailer": true,
+	"content-encoding": true,
 }
 
 const headerTokenPunct = "!#$%&'*+-.^_`|~"
@@ -221,16 +245,175 @@ func validateHeaders(path string, c *Config) error {
 			if v == "" {
 				return fmt.Errorf("%s: %q: header %s must be a non-empty string", path, set.key, name)
 			}
-			if !set.fromFile {
-				for i := 0; i < len(v); i++ {
-					if v[i] < 0x20 || v[i] > 0x7e {
-						return fmt.Errorf("%s: %q: header %s has a byte outside printable ASCII", path, set.key, name)
-					}
+			if set.fromFile {
+				expanded, err := ExpandTilde(v)
+				if err != nil {
+					return fmt.Errorf("%s: %q: header %s: %w", path, set.key, name, err)
+				}
+				// A relative path would be read from whatever directory
+				// the agent session runs in.
+				if !strings.HasPrefix(expanded, "/") {
+					return fmt.Errorf("%s: %q: header %s: the path must be absolute (or start with ~) after expansion", path, set.key, name)
+				}
+				continue
+			}
+			for i := 0; i < len(v); i++ {
+				if v[i] < 0x20 || v[i] > 0x7e {
+					return fmt.Errorf("%s: %q: header %s has a byte outside printable ASCII", path, set.key, name)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// URL byte and port limits; mirror validate_url in wrapper/src/config.c.
+const (
+	urlByteMaxBanned = 0x20 // space and every control byte
+	urlByteDEL       = 0x7f
+	urlPortMax       = 65535
+	urlPortMaxDigits = 5
+)
+
+// validateURL accepts only plain http:// to a loopback host, with an
+// optional 1..65535 port and path, and no space or control byte. It
+// follows the wrapper's grammar rather than net/url so the two cannot
+// disagree: net/url accepts a userinfo, a bare query, an upper-case
+// scheme, an empty port and a space in the path, and lowercases the
+// scheme. Error messages never repeat the raw URL.
+func validateURL(path, raw string) error {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= urlByteMaxBanned || raw[i] == urlByteDEL {
+			return fmt.Errorf("%s: url has a space or control byte at offset %d", path, i)
+		}
+	}
+	const prefix = "http://"
+	if !strings.HasPrefix(raw, prefix) {
+		return fmt.Errorf("%s: url scheme must be http; https and remote hosts are out of scope for v1", path)
+	}
+	rest := raw[len(prefix):]
+	var host, after string
+	if strings.HasPrefix(rest, "[") {
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return fmt.Errorf("%s: url has an unterminated '[' in the host", path)
+		}
+		host, after = rest[1:end], rest[end+1:]
+		if after != "" && after[0] != ':' && after[0] != '/' {
+			return fmt.Errorf("%s: unexpected text after the bracketed host in the url", path)
+		}
+	} else {
+		end := strings.IndexAny(rest, ":/")
+		if end < 0 {
+			end = len(rest)
+		}
+		host, after = rest[:end], rest[end:]
+	}
+	if host == "" {
+		return fmt.Errorf("%s: url missing host", path)
+	}
+	if !isLoopback(host) {
+		return fmt.Errorf("%s: url host must be loopback (localhost / 127.0.0.1 / ::1); got %q", path, host)
+	}
+	if strings.HasPrefix(after, ":") {
+		digits := after[1:]
+		if slash := strings.IndexByte(digits, '/'); slash >= 0 {
+			digits = digits[:slash]
+		}
+		port, err := strconv.Atoi(digits)
+		if digits == "" || len(digits) > urlPortMaxDigits || err != nil ||
+			strings.Trim(digits, "0123456789") != "" || port < 1 || port > urlPortMax {
+			return fmt.Errorf("%s: url has an invalid port", path)
+		}
+	}
+	return nil
+}
+
+func isPresent(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
+// stringBytesOK reports whether no string in the document holds a
+// \u0000 escape or a raw control byte. The wrapper's JSON parser would
+// truncate the first at the NUL and accepts the second, where Go's
+// rejects it; neither validator accepts either. Mirrors
+// string_bytes_ok in wrapper/src/config.c.
+func stringBytesOK(data []byte) bool {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		b := data[i]
+		if !inString {
+			if b == '"' {
+				inString = true
+			}
+			continue
+		}
+		if b < 0x20 {
+			return false
+		}
+		switch b {
+		case '"':
+			inString = false
+		case '\\':
+			if i+5 < len(data) && data[i+1] == 'u' && string(data[i+2:i+6]) == "0000" {
+				return false
+			}
+			i++
+		}
+	}
+	return true
+}
+
+// maxJSONDepth matches the wrapper's JSON parser nesting limit.
+const maxJSONDepth = 1000
+
+// firstDuplicateKey returns the first key repeated within one object
+// anywhere in the document, or "". The wrapper's parser answers a
+// lookup with the first copy and Go's with the last; rejecting
+// duplicates leaves one answer. The data is already valid JSON.
+func firstDuplicateKey(data []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	return dupWalk(dec, 0)
+}
+
+func dupWalk(dec *json.Decoder, depth int) (string, error) {
+	if depth > maxJSONDepth {
+		return "", errors.New("nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return "", nil
+	}
+	switch delim {
+	case '[':
+		for dec.More() {
+			if key, err := dupWalk(dec, depth+1); err != nil || key != "" {
+				return key, err
+			}
+		}
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return "", err
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				return key, nil
+			}
+			seen[key] = true
+			if dupKey, err := dupWalk(dec, depth+1); err != nil || dupKey != "" {
+				return dupKey, err
+			}
+		}
+	}
+	_, err = dec.Token() // closing delimiter
+	return "", err
 }
 
 func isLoopback(host string) bool {
@@ -243,11 +426,44 @@ func isLoopback(host string) bool {
 
 // ParseFile reads and parses one config file.
 func ParseFile(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := readRegularFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return ParseBytes(path, data)
+}
+
+// maxConfigFile bounds how much of a config file is read. A config is
+// a few hundred bytes; the cap stops an unexpected path (a device, an
+// endless file) from exhausting memory. Mirrors CONFIG_FILE_MAX in
+// wrapper/src/config.c.
+const maxConfigFile = 1 << 20
+
+// readRegularFile reads a regular file. The open is non-blocking and
+// the type is checked on the open descriptor: a FIFO or tty named
+// *.json in a config directory would otherwise block the daemon's
+// discovery walk before it could say why.
+func readRegularFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFile+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigFile {
+		return nil, fmt.Errorf("larger than %d bytes", maxConfigFile)
+	}
+	return data, nil
 }
 
 // ExpandTilde resolves a leading `~` or `~user` path segment to an
@@ -269,7 +485,12 @@ func ExpandTilde(p string) (string, error) {
 	case head == "~":
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", err
+			// No $HOME: fall back to the passwd entry, as the wrapper does.
+			u, uerr := user.Current()
+			if uerr != nil {
+				return "", err
+			}
+			home = u.HomeDir
 		}
 		return home + tail, nil
 	default:

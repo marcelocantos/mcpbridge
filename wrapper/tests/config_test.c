@@ -18,9 +18,13 @@
 
 #include "cJSON.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 /* Corpus lives at the repo root; the wrapper's tests run with cwd
  * set to wrapper/, so one level up. */
@@ -63,7 +67,42 @@ static char *read_file(const char *path) {
     return buf;
 }
 
+/* The loader opens only regular files. A FIFO or directory at the
+ * config path must fail at once with a message, not hang waiting for a
+ * writer. SIGALRM (default action) ends the test if it does hang. */
+static void check_non_regular_config(void) {
+    /* mkdtemp is hidden under strict POSIX feature macros on macOS. */
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/tmp/mcpb-cfgtest-%ld", (long)getpid());
+    if (mkdir(dir, 0700) != 0) {
+        CHECK(0, "mkdir test directory");
+        return;
+    }
+    char fifo[256];
+    snprintf(fifo, sizeof(fifo), "%s/fifo.json", dir);
+    CHECK(mkfifo(fifo, 0600) == 0, "mkfifo");
+
+    alarm(5);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    struct config *c = config_load(fifo);
+    CHECK(c == NULL, "a FIFO is not loaded as a config");
+    config_free(c);
+    c = config_load(dir);
+    CHECK(c == NULL, "a directory is not loaded as a config");
+    config_free(c);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+    long ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    CHECK(ms < 500, "non-regular config paths fail without blocking");
+
+    unlink(fifo);
+    rmdir(dir);
+}
+
 int main(void) {
+    check_non_regular_config();
+
     char manifest_path[512];
     snprintf(manifest_path, sizeof(manifest_path), "%s/cases.json", CORPUS_DIR);
     char *manifest_text = read_file(manifest_path);

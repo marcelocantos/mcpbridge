@@ -49,6 +49,11 @@
  * URL parsing
  * ============================================================= */
 
+/* Bytes a URL may never contain: everything up to and including space,
+ * and DEL. */
+#define HTTP_URL_BYTE_MAX_BANNED 0x20
+#define HTTP_URL_BYTE_DEL        0x7f
+
 struct http_url {
     char host[256];   /* e.g. "localhost" */
     int  port;        /* e.g. 19419 */
@@ -72,6 +77,17 @@ static int http_url_parse(const char *url, struct http_url *out) {
     if (url == NULL || out == NULL) {
         errno = EINVAL;
         return -1;
+    }
+
+    /* The URL is copied into the request line; a space or control byte
+     * would end or split it. config.c refuses these first, so this
+     * guards callers that reach the transport directly. */
+    for (const unsigned char *b = (const unsigned char *)url; *b != '\0'; b++) {
+        if (*b <= HTTP_URL_BYTE_MAX_BANNED || *b == HTTP_URL_BYTE_DEL) {
+            log_error("http_url: url has a space or control byte");
+            errno = EINVAL;
+            return -1;
+        }
     }
 
     const char *p = url;
@@ -390,6 +406,12 @@ static ssize_t read_some(int fd, void *buf, size_t n, long long deadline_ms) {
  * no length, multipart, etc.) is rejected.
  * ============================================================= */
 
+#define HTTP_STATUS_UNAUTHORIZED 401
+#define HTTP_STATUS_FORBIDDEN    403
+
+/* Longest reason phrase kept (with the NUL). */
+#define HTTP_REASON_MAX 64
+
 struct http_response {
     int    status;            /* e.g. 200 */
     int    is_sse;            /* 1 if Content-Type: text/event-stream */
@@ -398,6 +420,8 @@ struct http_response {
     char  *session_id;        /* heap copy of MCP-Session-Id; NULL if none */
     int    session_id_bad;    /* 1 if a session id had a byte outside
                                * visible ASCII; nothing is stored */
+    char   reason[HTTP_REASON_MAX]; /* status-line reason phrase, printable
+                                     * ASCII only; "" if none */
 };
 
 /* The MCP transport spec limits a session id to visible ASCII. The
@@ -505,12 +529,27 @@ static int parse_response_headers(char *hdr, size_t hdr_len,
                     errno = EPROTO;
                     return -1;
                 }
-                out->status = (int)strtol(sp + 1, NULL, 10);
+                char *after_status = NULL;
+                out->status = (int)strtol(sp + 1, &after_status, 10);
                 if (out->status < 100 || out->status > 599) {
                     log_error("http: invalid status %d", out->status);
                     errno = EPROTO;
                     return -1;
                 }
+                /* The reason phrase comes from the upstream, so only
+                 * printable ASCII is kept before it can reach an
+                 * error message. */
+                size_t rn = 0;
+                for (const char *r = after_status; *r != '\0' && rn < sizeof(out->reason) - 1; r++) {
+                    unsigned char ch = (unsigned char)*r;
+                    if (ch >= 0x20 && ch <= 0x7e) {
+                        if (ch == ' ' && rn == 0) {
+                            continue;
+                        }
+                        out->reason[rn++] = (char)ch;
+                    }
+                }
+                out->reason[rn] = '\0';
             } else if (line[0] != '\0') {
                 char *colon = strchr(line, ':');
                 if (colon != NULL) {
@@ -1131,23 +1170,66 @@ static int tcp_connect_with_backoff(const char *host, int port,
 
 #define HEADER_FILE_MAX 4096
 
-/* Read a header value from `path` into `out` (cap bytes, NUL-terminated),
- * trimming surrounding whitespace. Returns 0, or -1 after writing a
- * reason to h->last_error. The value is never written to any message. */
+/* A credential file must be readable by its owner alone: any group or
+ * other permission bit means someone else could have read or replaced
+ * it. Spyder applies the same rule to its own file. */
+#define HEADER_FILE_FORBIDDEN_MODE (S_IRWXG | S_IRWXO)
+#define HEADER_FILE_MODE_MASK      07777
+
+/* Free a buffer that held credential bytes, zeroing `n` bytes first. */
+static void wipe_free(char *p, size_t n) {
+    mcpb_secure_zero(p, n);
+    free(p);
+}
+
+/* Read a header value from `e->file` into `out` (cap bytes, NUL-
+ * terminated), trimming surrounding whitespace. Returns 0, or -1 after
+ * writing a reason to h->last_error. The value is never written to any
+ * message. The caller zeroes `out` whether or not this succeeds.
+ *
+ * The open is non-blocking and never adopts a controlling terminal: a
+ * FIFO, tty or device at this path would otherwise hold the request
+ * until the writer or the user showed up, ignoring the tool timeout.
+ * The type, mode and owner are then checked on the open descriptor, so
+ * the file cannot change between the check and the read. */
 static int read_header_file(struct http_self *h, const struct extra_header *e,
                             char *out, size_t cap) {
-    int fd = open(e->file, O_RDONLY | O_CLOEXEC);
+    int fd = open(e->file, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     if (fd < 0) {
         snprintf(h->last_error, sizeof(h->last_error),
-                 "cannot read file %s for request header %s: %s",
-                 e->file, e->name, strerror(errno));
+                 "request header %s: cannot read file %s: %s",
+                 e->name, e->file, strerror(errno));
         return -1;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
         snprintf(h->last_error, sizeof(h->last_error),
-                 "%s for request header %s is not a regular file",
-                 e->file, e->name);
+                 "request header %s: cannot read file %s: %s",
+                 e->name, e->file, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        snprintf(h->last_error, sizeof(h->last_error),
+                 "request header %s: file %s is not a regular file",
+                 e->name, e->file);
+        close(fd);
+        return -1;
+    }
+    if ((st.st_mode & HEADER_FILE_FORBIDDEN_MODE) != 0) {
+        snprintf(h->last_error, sizeof(h->last_error),
+                 "request header %s: file %s has mode %04o; it must be "
+                 "readable by its owner only (0600)",
+                 e->name, e->file,
+                 (unsigned)(st.st_mode & HEADER_FILE_MODE_MASK));
+        close(fd);
+        return -1;
+    }
+    if (st.st_uid != geteuid()) {
+        snprintf(h->last_error, sizeof(h->last_error),
+                 "request header %s: file %s is owned by uid %u, not the "
+                 "current user (uid %u)",
+                 e->name, e->file, (unsigned)st.st_uid, (unsigned)geteuid());
         close(fd);
         return -1;
     }
@@ -1157,8 +1239,8 @@ static int read_header_file(struct http_self *h, const struct extra_header *e,
         if (r < 0 && errno == EINTR) continue;
         if (r < 0) {
             snprintf(h->last_error, sizeof(h->last_error),
-                     "cannot read file %s for request header %s: %s",
-                     e->file, e->name, strerror(errno));
+                     "request header %s: cannot read file %s: %s",
+                     e->name, e->file, strerror(errno));
             close(fd);
             return -1;
         }
@@ -1166,8 +1248,8 @@ static int read_header_file(struct http_self *h, const struct extra_header *e,
         len += (size_t)r;
         if (len >= cap) {
             snprintf(h->last_error, sizeof(h->last_error),
-                     "file %s for request header %s is larger than %d bytes",
-                     e->file, e->name, HEADER_FILE_MAX);
+                     "request header %s: file %s is larger than %d bytes",
+                     e->name, e->file, HEADER_FILE_MAX);
             close(fd);
             return -1;
         }
@@ -1178,8 +1260,8 @@ static int read_header_file(struct http_self *h, const struct extra_header *e,
     while (len > start && isspace((unsigned char)out[len - 1])) len--;
     if (len == start) {
         snprintf(h->last_error, sizeof(h->last_error),
-                 "file %s for request header %s is empty",
-                 e->file, e->name);
+                 "request header %s: file %s is empty",
+                 e->name, e->file);
         return -1;
     }
     memmove(out, out + start, len - start);
@@ -1188,8 +1270,8 @@ static int read_header_file(struct http_self *h, const struct extra_header *e,
         unsigned char ch = (unsigned char)out[i];
         if (ch < 0x20 || ch > 0x7e) {
             snprintf(h->last_error, sizeof(h->last_error),
-                     "file %s for request header %s has a byte outside "
-                     "printable ASCII", e->file, e->name);
+                     "request header %s: file %s has a byte outside "
+                     "printable ASCII", e->name, e->file);
             return -1;
         }
     }
@@ -1198,8 +1280,8 @@ static int read_header_file(struct http_self *h, const struct extra_header *e,
 }
 
 /* Render every extra header as "Name: value\r\n" lines into a fresh
- * string (caller frees). File-backed values are read now. Returns NULL
- * on failure with h->last_error set. */
+ * string (caller frees with wipe_free). File-backed values are read
+ * now. Returns NULL on failure with h->last_error set. */
 static char *build_extra_headers(struct http_self *h) {
     size_t cap = 1;
     for (int i = 0; i < h->extra_count; i++) {
@@ -1215,14 +1297,19 @@ static char *build_extra_headers(struct http_self *h) {
         char fbuf[HEADER_FILE_MAX + 1];
         const char *value = e->value;
         if (e->file != NULL) {
-            if (read_header_file(h, e, fbuf, sizeof(fbuf)) != 0) {
-                free(out);
+            int rc = read_header_file(h, e, fbuf, sizeof(fbuf));
+            if (rc != 0) {
+                mcpb_secure_zero(fbuf, sizeof(fbuf));
+                wipe_free(out, cap);
                 return NULL;
             }
             value = fbuf;
         }
         used += (size_t)snprintf(out + used, cap - used, "%s: %s\r\n",
                                  e->name, value);
+        if (e->file != NULL) {
+            mcpb_secure_zero(fbuf, sizeof(fbuf));
+        }
     }
     return out;
 }
@@ -1249,7 +1336,7 @@ static int http_post_once(struct http_self *h,
     int fd = tcp_connect_with_backoff(h->url.host, h->url.port,
                                       deadline_ms);
     if (fd < 0) {
-        free(extra);
+        wipe_free(extra, strlen(extra) + 1);
         return -1;
     }
 
@@ -1279,10 +1366,10 @@ static int http_post_once(struct http_self *h,
         sid[0] ? "\r\n" : "",
         extra,
         body_len);
-    free(extra);
+    wipe_free(extra, strlen(extra) + 1);
     if (n <= 0 || (size_t)n >= header_cap) {
         log_error("http: request header overflow (n=%d)", n);
-        free(header);
+        wipe_free(header, header_cap);
         close(fd);
         errno = EMSGSIZE;
         return -1;
@@ -1291,12 +1378,12 @@ static int http_post_once(struct http_self *h,
     if (write_all_fd(fd, header, (size_t)n, deadline_ms) != 0) {
         int saved = errno;
         log_error("http: write request header: %s", strerror(saved));
-        free(header);
+        wipe_free(header, header_cap);
         close(fd);
         errno = saved;
         return -1;
     }
-    free(header);
+    wipe_free(header, header_cap);
     if (body_len > 0 && write_all_fd(fd, body_bytes, body_len, deadline_ms) != 0) {
         log_error("http: write request body: %s", strerror(errno));
         close(fd);
@@ -1330,7 +1417,12 @@ static int http_post_once(struct http_self *h,
          * and the wrapper's reinit path can recover transparently.
          * Without a session id (the very first request), 4xx is a
          * genuine error — we have nothing to re-handshake from. */
+        /* 401 and 403 are refusals, not session loss: reinitialising
+         * would only repeat the refusal and hide the status behind a
+         * bare error. */
         int stale = (resp.status >= 400 && resp.status < 500
+                  && resp.status != HTTP_STATUS_UNAUTHORIZED
+                  && resp.status != HTTP_STATUS_FORBIDDEN
                   && h->session_id != NULL && h->session_id[0] != '\0');
         free(resp.session_id);
         if (stale) {
@@ -1345,6 +1437,13 @@ static int http_post_once(struct http_self *h,
         }
         log_error("http: non-2xx status %d from POST %s",
                   resp.status, h->url.path);
+        snprintf(h->last_error, sizeof(h->last_error),
+                 "upstream answered HTTP %d%s%s%s", resp.status,
+                 resp.reason[0] != '\0' ? " " : "", resp.reason,
+                 (resp.status == HTTP_STATUS_UNAUTHORIZED
+               || resp.status == HTTP_STATUS_FORBIDDEN)
+                     ? " (the request was refused; check the credentials "
+                       "it needs)" : "");
         close(fd);
         errno = EPROTO;
         return -1;

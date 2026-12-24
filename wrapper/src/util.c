@@ -1,6 +1,11 @@
 /* Copyright 2026 Marcelo Cantos
  * SPDX-License-Identifier: Apache-2.0 */
 
+/* memset_s is C11 Annex K; Apple's libc declares it only on request. */
+#ifdef __APPLE__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
+
 #include "util.h"
 
 #include <stdio.h>
@@ -15,6 +20,24 @@ void mcpbridge_request_shutdown(void) {
 
 int mcpbridge_shutdown_requested(void) {
     return shutdown_requested != 0;
+}
+
+#ifndef __APPLE__
+/* Calling memset through a volatile pointer stops the compiler proving
+ * the store dead. explicit_bzero would need _DEFAULT_SOURCE, which the
+ * strict -std=c11 build does not define. */
+static void *(*volatile secure_memset)(void *, int, size_t) = memset;
+#endif
+
+void mcpb_secure_zero(void *p, size_t n) {
+    if (p == NULL || n == 0) {
+        return;
+    }
+#ifdef __APPLE__
+    (void)memset_s(p, n, 0, n);
+#else
+    (void)secure_memset(p, 0, n);
+#endif
 }
 
 int str_eq(const char *a, const char *b) {

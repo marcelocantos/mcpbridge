@@ -29,6 +29,11 @@ void *xcalloc(size_t nmemb, size_t size);
 void *xrealloc(void *p, size_t n);
 char *xstrdup(const char *s);
 
+/* Overwrite `n` bytes at `p` with zeros in a way the optimiser may not
+ * remove, for credential copies about to be freed or to go out of
+ * scope. Safe on NULL. */
+void mcpb_secure_zero(void *p, size_t n);
+
 /* Process-wide shutdown flag. The wrapper's SIGINT/SIGTERM handler
  * sets it. Blocking reads check it so a signal during a tool call
  * returns instead of being swallowed and retried. */

@@ -48,12 +48,20 @@ grep-ability.
 | `args` | array of string | no | `[]` | **Stdio backend.** Arguments passed verbatim to `execvp`; no shell expansion. |
 | `url` | string | one of `command`/`url` | — | **HTTP backend.** Plain `http://` URL to a localhost MCP Streamable HTTP endpoint. Host must be `localhost`, `127.0.0.1`, or `::1` — the IPv6 literal in either bare or RFC 3986 bracketed form (`http://[::1]:9000/mcp`). `https://` and remote hosts are out of scope for v1. |
 | `tool_call_timeout_ms` | int | no | `300000` | **Wrapper-only.** Bounds how long any single tool call may wait for the upstream, including connect-retry backoff. `0` disables the per-call deadline. The daemon's `Config` struct does not carry this field; it never needs it, because only the wrapper talks to the upstream. |
-
-| `headers` | object | no | — | **HTTP backend only.** Extra request headers, name to literal value. For non-secret values. |
-| `headers_from_file` | object | no | — | **HTTP backend only.** Extra request headers, name to the path of a file (tilde-expanded) whose contents are the value. See below. |
+| `headers` | object | no | — | **HTTP backend only** (a `command` backend with this key, even `{}`, is rejected). Extra request headers, name to literal value. For non-secret values only: the config file carries the value in the clear. |
+| `headers_from_file` | object | no | — | **HTTP backend only** (rejected on a `command` backend, even as `{}`). Extra request headers, name to the **absolute** path of a file (`~` and `~user` are expanded; a path that is still relative afterwards is rejected) whose contents are the value. Needs mcpbridge v0.11.0 or later. See below. |
 
 Exactly one of `command` or `url` must be set. The wrapper picks
 the backend based on which field is populated.
+
+Both validators also refuse input whose shape the two JSON parsers
+could read differently: a key repeated within one object, a `\u0000`
+escape or raw control byte inside a string, text after the closing
+brace, a config path that is not a regular file (a FIFO or directory
+is refused, not opened), and a `url` containing a space, control byte
+or DEL (it is copied into the HTTP request line). The `url` grammar is
+exactly `http://HOST[:PORT][/PATH]`: lower-case scheme, no userinfo,
+`HOST` one of the loopback names (case-sensitive), `PORT` 1 to 65535.
 
 Two independent implementations validate this schema: the wrapper's
 `wrapper/src/config.c` and the daemon's `daemon/internal/config`.
@@ -76,7 +84,9 @@ here and the corpus must change with it, or `make test` goes red.
 An HTTP backend that gates verbs on a header (for example spyder's
 `X-Spyder-Local-Auth`) needs the wrapper to send it. Put the **path**
 of the credential file in `headers_from_file`; the credential itself
-never enters the config:
+never enters the config. Requires mcpbridge v0.11.0 or later. Older
+builds ignore the key, so the header is silently not sent; check
+`mcpbridge --version`.
 
 ```json
 {
@@ -87,23 +97,72 @@ never enters the config:
 }
 ```
 
-- The file is read **before every request**, so a rotated credential
-  is picked up without restarting anything. Leading and trailing
+### The credential file
+
+- It is read **before every request**, so a rotated credential is
+  picked up without restarting anything. Leading and trailing
   whitespace (including the final newline) is trimmed.
-- A missing, unreadable, empty, over-4096-byte, non-regular or
-  non-printable-ASCII file fails **that request** with a JSON-RPC
-  error (`-32003`, "upstream request failed: cannot read file <path>
-  for request header <name>: <reason>") and a line on the wrapper's
-  stderr. The request is not sent. The next request retries the file.
+- It must be a **regular file** (a FIFO, directory, tty or device is
+  refused without being waited on), **owned by the user running the
+  wrapper**, with **no group or other permission bits** (mode `0600`;
+  anything with `& 077` set is refused and the error names the mode),
+  at most 4096 bytes, non-empty after trimming, and printable ASCII
+  only. Symlinks are followed and the target is judged.
+- A file that fails any of these fails **that request** with a
+  JSON-RPC error (`-32003`, "mcpbridge: upstream request failed:
+  request header <name>: file <path> <reason>") and a line on the
+  wrapper's stderr. The request is not sent. The next request reads
+  the file again.
+- The path must be absolute after `~` expansion. A relative path would
+  be read from whatever directory the agent session runs in, so a file
+  planted there would supply the credential; it is rejected when the
+  config is loaded.
 - The value is never logged, echoed in an error, or stored in the
-  config. Only the header name and file path appear in messages.
-- A header name must be an RFC 7230 token and may appear once across
-  both objects (case-insensitive). The headers mcpbridge writes itself
-  (`Host`, `Content-Length`, `Content-Type`, `Accept`, `Connection`,
-  `Transfer-Encoding`, `MCP-Session-Id`, `MCP-Protocol-Version`)
-  cannot be overridden.
-- Both objects are rejected on a `command` backend. The daemon
-  validates them but never reads the files.
+  config, and the wrapper overwrites its own copies of it before
+  freeing them (it cannot reach copies made by the C library or the
+  kernel). Only the header name and file path appear in messages.
+
+### What the header protects, and what it does not
+
+- **The credential goes to whoever holds the port.** It is read before
+  the connection is made, and a connection that fails is retried until
+  the call timeout. If the real server is down, another local process
+  that binds the port receives the header on the next retry. The
+  wrapper does not authenticate the server it is talking to.
+- **`localhost` is checked by name only.** The wrapper accepts the
+  string `localhost` and then lets the system resolver choose the
+  address, so a changed hosts file or resolver configuration decides
+  where the credential goes. Use `127.0.0.1` in `url` for any
+  backend that has `headers_from_file`.
+- **An agent that talks to the backend through the bridge acts as the
+  credential's owner.** The wrapper adds the header to every request it
+  sends, whatever the agent asked for. Anything the credential
+  authorises, every agent session using this config can do. Do not
+  point `headers_from_file` at a credential broader than the agents
+  using the config should hold.
+- The file's mode and owner checks stop another local user from
+  planting or reading the credential. They do not stop other processes
+  running as you.
+
+### Header names
+
+A header name must be an RFC 7230 token and may appear once across both
+objects (case-insensitive, and also within one object: a repeated key
+is rejected). Literal values in `headers` must be printable ASCII.
+The headers mcpbridge writes itself or that change how the upstream
+frames the request cannot be set: `Host`, `Content-Length`,
+`Content-Type`, `Accept`, `Connection`, `Transfer-Encoding`,
+`MCP-Session-Id`, `MCP-Protocol-Version`, `Expect`, `Upgrade`, `TE`,
+`Trailer` and `Content-Encoding`. The daemon validates both objects
+the same way but never reads the files.
+
+### Upstream refusals
+
+A `401` or `403` from the upstream is reported to the agent as a
+`-32003` error carrying the status and reason ("upstream answered HTTP
+401 Unauthorized (the request was refused; ...)"). It is never treated
+as a lost session, so it does not trigger a re-initialise. Other `4xx`
+answers with a live session still do, as before.
 
 ## Example configs
 

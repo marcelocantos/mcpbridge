@@ -8,49 +8,153 @@
 #include <cJSON.h>
 
 #include <errno.h>
-#include <strings.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 /* ---------- File slurp ---------- */
 
+/* A config file is a few hundred bytes. The cap bounds memory when the
+ * path names something unexpected (a device, an endless file). */
+#define CONFIG_FILE_MAX (1024 * 1024)
+
 /* Read the entire contents of `path` into a freshly allocated null-
- * terminated buffer. Returns NULL on error after writing a message to
- * stderr. */
-static char *slurp(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (f == NULL) {
+ * terminated buffer, storing the byte count in *len_out. Only a
+ * regular file is read: opening a FIFO, a device or a tty would block
+ * or hang the wrapper before it could say why, so the open is
+ * non-blocking and the type is checked on the descriptor itself.
+ * Returns NULL on error after writing a message to stderr. */
+static char *slurp(const char *path, size_t *len_out) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) {
         fprintf(stderr, "mcpbridge: %s: %s\n", path, strerror(errno));
         return NULL;
     }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fprintf(stderr, "mcpbridge: %s: seek: %s\n", path, strerror(errno));
-        fclose(f);
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "mcpbridge: %s: %s\n", path, strerror(errno));
+        close(fd);
         return NULL;
     }
-    long n = ftell(f);
-    if (n < 0) {
-        fprintf(stderr, "mcpbridge: %s: tell: %s\n", path, strerror(errno));
-        fclose(f);
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "mcpbridge: %s: not a regular file\n", path);
+        close(fd);
         return NULL;
     }
-    rewind(f);
-    char *buf = xmalloc((size_t)n + 1);
-    size_t got = fread(buf, 1, (size_t)n, f);
-    fclose(f);
-    if (got != (size_t)n) {
-        fprintf(stderr, "mcpbridge: %s: short read\n", path);
-        free(buf);
-        return NULL;
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = xmalloc(cap);
+    for (;;) {
+        if (len + 1 >= cap) {
+            if (cap >= CONFIG_FILE_MAX) {
+                fprintf(stderr, "mcpbridge: %s: larger than %d bytes\n",
+                        path, CONFIG_FILE_MAX);
+                free(buf);
+                close(fd);
+                return NULL;
+            }
+            cap *= 2;
+            buf = xrealloc(buf, cap);
+        }
+        ssize_t r = read(fd, buf + len, cap - len - 1);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r < 0) {
+            fprintf(stderr, "mcpbridge: %s: read: %s\n", path, strerror(errno));
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (r == 0) {
+            break;
+        }
+        len += (size_t)r;
     }
-    buf[n] = '\0';
+    close(fd);
+    buf[len] = '\0';
+    *len_out = len;
     return buf;
+}
+
+/* ---------- Document-level shape checks ---------- */
+
+/* Reject a document with a \u0000 escape or a raw control byte
+ * (below 0x20) inside a string. cJSON stores strings NUL-terminated,
+ * so the first would be silently truncated where Go's decoder keeps
+ * the byte, and cJSON accepts the second where Go's rejects it;
+ * neither validator accepts either. Returns 1 if the text has none.
+ * Mirrors stringBytesOK in daemon/internal/config/config.go. */
+static int string_bytes_ok(const char *s) {
+    int in_string = 0;
+    for (; *s != '\0'; s++) {
+        if (!in_string) {
+            if (*s == '"') {
+                in_string = 1;
+            }
+            continue;
+        }
+        if ((unsigned char)*s < 0x20) {
+            return 0;
+        }
+        if (*s == '"') {
+            in_string = 0;
+        } else if (*s == '\\') {
+            if (s[1] == 'u' && s[2] == '0' && s[3] == '0' &&
+                s[4] == '0' && s[5] == '0') {
+                return 0;
+            }
+            if (s[1] == '\0') {
+                return 1;
+            }
+            s++;
+        }
+    }
+    return 1;
+}
+
+static int cmp_keys(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Reject an object that repeats a key, at any depth. cJSON keeps both
+ * copies and answers lookups with the first; Go's decoder keeps the
+ * last. With no duplicates there is one answer. Returns 1 if clean. */
+static int no_duplicate_keys(const cJSON *node, const char **dup) {
+    if (!cJSON_IsObject(node) && !cJSON_IsArray(node)) {
+        return 1;
+    }
+    int n = cJSON_GetArraySize(node);
+    const char **keys = NULL;
+    if (cJSON_IsObject(node) && n > 1) {
+        keys = xcalloc((size_t)n, sizeof(*keys));
+    }
+    int i = 0;
+    int clean = 1;
+    for (const cJSON *child = node->child; child != NULL && clean; child = child->next) {
+        if (keys != NULL) {
+            keys[i++] = child->string != NULL ? child->string : "";
+        }
+        clean = no_duplicate_keys(child, dup);
+    }
+    if (clean && keys != NULL) {
+        qsort(keys, (size_t)n, sizeof(*keys), cmp_keys);
+        for (int k = 1; k < n; k++) {
+            if (strcmp(keys[k - 1], keys[k]) == 0) {
+                *dup = keys[k];
+                clean = 0;
+                break;
+            }
+        }
+    }
+    free(keys);
+    return clean;
 }
 
 /* ---------- Tilde expansion ---------- */
@@ -103,10 +207,29 @@ char *expand_tilde(const char *p) {
 
 /* ---------- URL validation ---------- */
 
+/* Bytes a URL may never contain: everything up to and including space,
+ * and DEL. */
+#define URL_BYTE_MAX_BANNED 0x20
+#define URL_BYTE_DEL        0x7f
+
+/* A TCP port is at most five digits. */
+#define URL_PORT_MAX_DIGITS 5
+#define URL_PORT_MAX        65535
+
 /* Reject any url that isn't plain http:// to a loopback host. Returns
  * 1 if valid, 0 otherwise. On failure, writes a clear error to
  * stderr. */
 static int validate_url(const char *url, const char *path) {
+    /* The URL is copied into the HTTP request line. A space, CR, LF,
+     * NUL or other control byte would end or split that line. */
+    for (const unsigned char *p = (const unsigned char *)url; *p != '\0'; p++) {
+        if (*p <= URL_BYTE_MAX_BANNED || *p == URL_BYTE_DEL) {
+            fprintf(stderr,
+                    "mcpbridge: %s: url has a space or control byte at offset %zu\n",
+                    path, (size_t)((const char *)p - url));
+            return 0;
+        }
+    }
     /* Scheme. */
     static const char http[] = "http://";
     if (strncmp(url, http, sizeof(http) - 1) != 0) {
@@ -174,6 +297,24 @@ static int validate_url(const char *url, const char *path) {
                 path, host);
         return 0;
     }
+
+    /* Port, when present: one to five digits, 1..65535. `after` is the
+     * text following the host. */
+    const char *after = (*(url + sizeof(http) - 1) == '[') ? host_end + 1 : host_end;
+    if (*after == ':') {
+        const char *digits = after + 1;
+        size_t nd = 0;
+        long port = 0;
+        while (digits[nd] >= '0' && digits[nd] <= '9' && nd <= URL_PORT_MAX_DIGITS) {
+            port = port * 10 + (digits[nd] - '0');
+            nd++;
+        }
+        if (nd == 0 || nd > URL_PORT_MAX_DIGITS || port < 1 || port > URL_PORT_MAX ||
+            (digits[nd] != '\0' && digits[nd] != '/')) {
+            fprintf(stderr, "mcpbridge: %s: url has an invalid port\n", path);
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -183,6 +324,9 @@ static int validate_url(const char *url, const char *path) {
 static const char *const reserved_headers[] = {
     "host", "content-length", "content-type", "accept", "connection",
     "transfer-encoding", "mcp-session-id", "mcp-protocol-version",
+    /* Framing and hop-by-hop headers: they change how the upstream
+     * reads the request, so a config may not set them. */
+    "expect", "upgrade", "te", "trailer", "content-encoding",
 };
 
 static int header_name_ok(const char *n) {
@@ -264,6 +408,17 @@ static int load_headers(struct config *c, cJSON *root, const char *key,
                 free(h.name);
                 return 0;
             }
+            /* A relative path would be read from whatever directory the
+             * agent session happens to run in, so a file planted there
+             * would supply the credential. */
+            if (h.file[0] != '/') {
+                fprintf(stderr,
+                        "mcpbridge: %s: \"%s\": header %s: the path must be absolute (or start with ~) after expansion\n",
+                        path, key, name);
+                free(h.file);
+                free(h.name);
+                return 0;
+            }
         } else {
             if (!header_value_ok(item->valuestring)) {
                 fprintf(stderr, "mcpbridge: %s: \"%s\": header %s has a byte outside printable ASCII\n",
@@ -320,12 +475,27 @@ static char *basename_dup(const char *path) {
 }
 
 struct config *config_load(const char *path) {
-    char *body = slurp(path);
+    size_t body_len = 0;
+    char *body = slurp(path, &body_len);
     if (body == NULL) {
         return NULL;
     }
+    /* A raw NUL would end the C string and hide whatever follows it,
+     * where Go's decoder rejects the file. */
+    if (memchr(body, '\0', body_len) != NULL) {
+        fprintf(stderr, "mcpbridge: %s: contains a NUL byte\n", path);
+        free(body);
+        return NULL;
+    }
+    if (!string_bytes_ok(body)) {
+        fprintf(stderr, "mcpbridge: %s: a string holds a NUL escape or a raw control byte\n", path);
+        free(body);
+        return NULL;
+    }
 
-    cJSON *root = cJSON_Parse(body);
+    /* Require the document to be the whole file: cJSON_Parse alone
+     * ignores anything after the first value, which Go rejects. */
+    cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
     if (root == NULL) {
         const char *err = cJSON_GetErrorPtr();
         fprintf(stderr, "mcpbridge: %s: invalid JSON%s%s\n",
@@ -336,6 +506,14 @@ struct config *config_load(const char *path) {
         return NULL;
     }
     free(body);
+
+    const char *dup_key = NULL;
+    if (!no_duplicate_keys(root, &dup_key)) {
+        fprintf(stderr, "mcpbridge: %s: key \"%s\" appears more than once in one object\n",
+                path, dup_key);
+        cJSON_Delete(root);
+        return NULL;
+    }
 
     struct config *c = xcalloc(1, sizeof(*c));
     c->source_path = xstrdup(path);

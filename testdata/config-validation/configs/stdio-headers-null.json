@@ -1,0 +1,7 @@
+{
+  "schema": 2,
+  "name": "t",
+  "command": "/bin/echo",
+  "headers": null,
+  "headers_from_file": null
+}

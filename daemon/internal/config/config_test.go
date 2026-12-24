@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const stdioNoSource = `{
@@ -321,5 +323,75 @@ func TestLoadSkipsMissingDirs(t *testing.T) {
 	}
 	if len(res.Configs) != 1 {
 		t.Errorf("want 1 config, got %d", len(res.Configs))
+	}
+}
+
+// A FIFO or directory named *.json in a config directory must fail the
+// load promptly: opening a FIFO with no writer blocks, and the
+// daemon's discovery walk would hang before it could report why.
+func TestLoadRefusesNonRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	good := filepath.Join(dir, "good.json")
+	if err := os.WriteFile(good, []byte(httpBackend), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan *LoadResult, 1)
+	go func() { done <- Load(dir) }()
+	if _, err := ParseFile(filepath.Join(dir, "sub.json")); err == nil ||
+		!strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("ParseFile on a directory: %v", err)
+	}
+	select {
+	case res := <-done:
+		// Load skips directories itself; the FIFO is the file it opens.
+		if len(res.Errors) != 1 {
+			t.Errorf("want 1 error (the FIFO), got %d: %v", len(res.Errors), res.Errors)
+		}
+		for _, e := range res.Errors {
+			if !strings.Contains(e.Error(), "not a regular file") {
+				t.Errorf("error should say not a regular file: %v", e)
+			}
+		}
+		if _, ok := res.Configs["vellum"]; !ok {
+			t.Error("the good config beside them should still load")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Load blocked on a FIFO")
+	}
+}
+
+func TestParseRejectsHeaderShapes(t *testing.T) {
+	cases := map[string]string{
+		"relative path": `{"schema":2,"name":"x","url":"http://127.0.0.1:1/m",
+			"headers_from_file":{"X-A":"creds/token"}}`,
+		"unknown ~user": `{"schema":2,"name":"x","url":"http://127.0.0.1:1/m",
+			"headers_from_file":{"X-A":"~no-such-user-mcpbridge/t"}}`,
+		"duplicate key in one object": `{"schema":2,"name":"x","url":"http://127.0.0.1:1/m",
+			"headers":{"X-A":"1","X-A":"2"}}`,
+		"NUL escape": `{"schema":2,"name":"x","url":"http://127.0.0.1:1/m",
+			"headers":{"X-A":"a\u0000b"}}`,
+		"empty headers on a command backend": `{"schema":2,"name":"x","command":"/bin/echo",
+			"headers":{}}`,
+		"reserved Expect": `{"schema":2,"name":"x","url":"http://127.0.0.1:1/m",
+			"headers":{"Expect":"100-continue"}}`,
+		"CRLF in url": `{"schema":2,"name":"x","url":"http://127.0.0.1:1/m\r\nX: 1"}`,
+	}
+	for name, text := range cases {
+		if _, err := ParseBytes("t.json", []byte(text)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Errors name headers, never a value.
+	_, err := ParseBytes("t.json", []byte(`{"schema":2,"name":"x","url":"http://127.0.0.1:1/m",
+		"headers":{"X-A":"secret-value\u0001"}}`))
+	if err == nil || strings.Contains(err.Error(), "secret-value") {
+		t.Errorf("error must exist and not echo the value: %v", err)
 	}
 }

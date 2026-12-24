@@ -14,6 +14,10 @@
  *
  * Options:
  *   --port P     bind 127.0.0.1:P. Required.
+ *   --require-header NAME=VALUE
+ *                answer HTTP 401 to any request that does not carry
+ *                that header with exactly that value (the shape of
+ *                spyder's X-Spyder-Local-Auth gate).
  *   -v           verbose (stderr).
  *
  * After `listen` succeeds, the bound port is printed to stdout so a
@@ -55,6 +59,34 @@ static char fail_5xx_method[64] = "";
  * with a non-JSON body. The wrapper must fail that request and keep
  * the session (🎯T52). */
 static char garbage_method[64] = "";
+
+/* When set (via --require-header NAME=VALUE), a request without that
+ * exact header is answered 401 Unauthorized. */
+static char require_name[64]  = "";
+static char require_value[256] = "";
+
+static int has_required_header(const char *hdrs, size_t n) {
+    size_t nlen = strlen(require_name);
+    const char *p = hdrs;
+    const char *end = hdrs + n;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        if (eol == NULL) break;
+        if ((size_t)(eol - p) > nlen + 1 && strncasecmp(p, require_name, nlen) == 0
+         && p[nlen] == ':') {
+            const char *v = p + nlen + 1;
+            while (v < eol && *v == ' ') v++;
+            const char *ve = eol;
+            while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ')) ve--;
+            if ((size_t)(ve - v) == strlen(require_value)
+             && memcmp(v, require_value, (size_t)(ve - v)) == 0) {
+                return 1;
+            }
+        }
+        p = eol + 1;
+    }
+    return 0;
+}
 
 static void handle_sig(int s) {
     (void)s;
@@ -285,6 +317,22 @@ static void serve_one(int cfd) {
     char incoming_sid[64];
     parse_session_id(hbuf, hend, incoming_sid, sizeof(incoming_sid));
 
+    if (require_name[0] != '\0' && !has_required_header(hbuf, hend)) {
+        logv("response: 401 (required header %s missing or wrong)", require_name);
+        const char err_body[] = "Unauthorized";
+        char hdr[256];
+        int hn = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 401 Unauthorized\r\n"
+            "Content-Type: text/plain\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n"
+            "\r\n",
+            sizeof(err_body) - 1);
+        write_all(cfd, hdr, (size_t)hn);
+        write_all(cfd, err_body, sizeof(err_body) - 1);
+        return;
+    }
+
     char *body = malloc((size_t)clen + 1);
     int have = (int)(total - hend);
     if (have > 0) {
@@ -422,6 +470,19 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--fail-5xx-method") == 0 && i + 1 < argc) {
             snprintf(fail_5xx_method, sizeof(fail_5xx_method), "%s",
                      argv[++i]);
+            continue;
+        }
+        if (strcmp(argv[i], "--require-header") == 0 && i + 1 < argc) {
+            const char *spec = argv[++i];
+            const char *eq = strchr(spec, '=');
+            if (eq == NULL || (size_t)(eq - spec) >= sizeof(require_name)
+             || strlen(eq + 1) >= sizeof(require_value)) {
+                fprintf(stderr, "fake_http_mcp: bad --require-header\n");
+                return 2;
+            }
+            snprintf(require_name, sizeof(require_name), "%.*s",
+                     (int)(eq - spec), spec);
+            snprintf(require_value, sizeof(require_value), "%s", eq + 1);
             continue;
         }
         if (strcmp(argv[i], "--garbage-method") == 0 && i + 1 < argc) {

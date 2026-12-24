@@ -119,6 +119,206 @@
       "file": "http-header-file-not-string.json",
       "valid": false,
       "why": "headers_from_file values must be non-empty path strings"
+    },
+    {
+      "file": "http-header-dup-key.json",
+      "valid": false,
+      "why": "the same key twice in one headers object; Go kept the last, cJSON the first, so both now refuse"
+    },
+    {
+      "file": "http-header-dup-case-one-object.json",
+      "valid": false,
+      "why": "names differing only by case in one headers object are the same header"
+    },
+    {
+      "file": "top-level-dup-key.json",
+      "valid": false,
+      "why": "a repeated key anywhere in the document is refused: the two parsers disagree on which copy wins"
+    },
+    {
+      "file": "stdio-headers-empty-object.json",
+      "valid": false,
+      "why": "an empty headers object on a command backend is still a headers key"
+    },
+    {
+      "file": "stdio-headers-from-file-empty-object.json",
+      "valid": false,
+      "why": "an empty headers_from_file object on a command backend is still the key"
+    },
+    {
+      "file": "stdio-headers-null.json",
+      "valid": true,
+      "why": "null counts as absent in both validators"
+    },
+    {
+      "file": "http-header-file-nosuchuser.json",
+      "valid": false,
+      "why": "~user must name a real user, in both validators"
+    },
+    {
+      "file": "http-header-file-user-home.json",
+      "valid": true,
+      "why": "~user expands to that user's home, which is absolute (root exists on macOS and Linux)"
+    },
+    {
+      "file": "http-header-file-relative.json",
+      "valid": false,
+      "why": "a relative credential path would be read from the agent session's cwd"
+    },
+    {
+      "file": "http-header-file-dot-relative.json",
+      "valid": false,
+      "why": "./x is relative too"
+    },
+    {
+      "file": "http-header-literal-nul.json",
+      "valid": false,
+      "why": "a NUL in a literal header value must be refused, not truncated"
+    },
+    {
+      "file": "http-header-literal-cr.json",
+      "valid": false,
+      "why": "CR in a literal header value"
+    },
+    {
+      "file": "http-header-literal-lf.json",
+      "valid": false,
+      "why": "LF in a literal header value"
+    },
+    {
+      "file": "http-header-literal-del.json",
+      "valid": false,
+      "why": "DEL in a literal header value"
+    },
+    {
+      "file": "http-header-literal-nonascii.json",
+      "valid": false,
+      "why": "a byte above 0x7e in a literal header value"
+    },
+    {
+      "file": "http-header-literal-backslash-u0000-text.json",
+      "valid": true,
+      "why": "an escaped backslash followed by the text u0000 is printable ASCII, not a NUL escape"
+    },
+    {
+      "file": "raw-newline-in-string.json",
+      "valid": false,
+      "why": "a raw newline inside a string is invalid JSON; cJSON accepted it, Go did not"
+    },
+    {
+      "file": "trailing-garbage.json",
+      "valid": false,
+      "why": "text after the document; cJSON_Parse ignored it, Go refused"
+    },
+    {
+      "file": "trailing-nul.json",
+      "valid": false,
+      "why": "a NUL byte after the document hides what follows from a C string"
+    },
+    {
+      "file": "http-header-reserved-expect.json",
+      "valid": false,
+      "why": "Expect changes how the upstream reads the request and cannot be set"
+    },
+    {
+      "file": "http-header-reserved-upgrade.json",
+      "valid": false,
+      "why": "Upgrade changes how the upstream reads the request and cannot be set"
+    },
+    {
+      "file": "http-header-reserved-te.json",
+      "valid": false,
+      "why": "TE changes how the upstream reads the request and cannot be set"
+    },
+    {
+      "file": "http-header-reserved-trailer.json",
+      "valid": false,
+      "why": "Trailer changes how the upstream reads the request and cannot be set"
+    },
+    {
+      "file": "http-header-reserved-content-encoding.json",
+      "valid": false,
+      "why": "Content-Encoding changes how the upstream reads the request and cannot be set"
+    },
+    {
+      "file": "http-url-cr.json",
+      "valid": false,
+      "why": "CR/LF in a url would split the request line"
+    },
+    {
+      "file": "http-url-lf.json",
+      "valid": false,
+      "why": "a bare LF in a url"
+    },
+    {
+      "file": "http-url-space.json",
+      "valid": false,
+      "why": "a space in a url ends the request target"
+    },
+    {
+      "file": "http-url-nul.json",
+      "valid": false,
+      "why": "a NUL in a url"
+    },
+    {
+      "file": "http-url-del.json",
+      "valid": false,
+      "why": "DEL in a url"
+    },
+    {
+      "file": "http-url-tab.json",
+      "valid": false,
+      "why": "a tab in a url"
+    },
+    {
+      "file": "http-url-userinfo.json",
+      "valid": false,
+      "why": "userinfo before the host; net/url accepted it, the wrapper's host check did not"
+    },
+    {
+      "file": "http-url-bare-query.json",
+      "valid": false,
+      "why": "a query straight after the host"
+    },
+    {
+      "file": "http-url-upper-scheme.json",
+      "valid": false,
+      "why": "the scheme is matched exactly; net/url lowercased it"
+    },
+    {
+      "file": "http-url-empty-port.json",
+      "valid": false,
+      "why": "a colon with no port"
+    },
+    {
+      "file": "http-url-port-zero.json",
+      "valid": false,
+      "why": "port 0"
+    },
+    {
+      "file": "http-url-port-too-big.json",
+      "valid": false,
+      "why": "port above 65535"
+    },
+    {
+      "file": "http-url-port-text.json",
+      "valid": false,
+      "why": "a non-numeric port"
+    },
+    {
+      "file": "http-url-port-plus.json",
+      "valid": false,
+      "why": "a signed port"
+    },
+    {
+      "file": "http-url-port-max.json",
+      "valid": true,
+      "why": "the largest port"
+    },
+    {
+      "file": "http-url-path-query.json",
+      "valid": true,
+      "why": "a query after a path is part of the request target"
     }
   ]
 }

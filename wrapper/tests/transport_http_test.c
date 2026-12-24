@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -594,6 +595,13 @@ static void test_bad_url(void) {
     t = transport_http_new("http://localhost");
     CHECK(t != NULL, "default path accepted");
     if (t) transport_destroy(t);
+
+    t = transport_http_new("http://127.0.0.1:1/mcp\r\nX-Injected: 1");
+    CHECK(t == NULL, "CR/LF in the url rejected");
+    t = transport_http_new("http://127.0.0.1:1/m cp");
+    CHECK(t == NULL, "a space in the url rejected");
+    t = transport_http_new("http://127.0.0.1:1/m\177cp");
+    CHECK(t == NULL, "DEL in the url rejected");
 }
 
 /* Peer that accepts one connection, optionally writes a 200 with a
@@ -1644,9 +1652,14 @@ static int start_header_peer(const char *const *expect, int nreq,
     return (int)ntohs((uint16_t)port_be);
 }
 
-static void write_file(const char *path, const char *text) {
-    FILE *f = fopen(path, "wb");
-    if (f != NULL) { fputs(text, f); fclose(f); }
+/* Write `n` bytes to `path` with mode 0600, the only mode the
+ * transport accepts for a credential file. */
+static void write_cred(const char *path, const char *text, size_t n) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    (void)fchmod(fd, 0600);
+    (void)write(fd, text, n);
+    close(fd);
 }
 
 static int send_init(struct transport *t) {
@@ -1654,18 +1667,23 @@ static int send_init(struct transport *t) {
     return transport_send(t, init, sizeof(init) - 1);
 }
 
+#define HEADER_FILE_LIMIT 4096
+
 /* The credential file is read before every request, so a missing or
  * bad file fails that request visibly (EPROTO plus a reason naming the
  * header and file, never the value) and the next request recovers once
  * the file is fixed; a rotated value is picked up without a restart;
- * and the value is never logged. */
+ * a value at the 4096-byte limit is sent whole; and the value is never
+ * logged. */
 static void test_headers_from_file(void) {
     const char secret1[] = "FAKE-LOCAL-AUTH-0123456789-not-real";
     const char secret2[] = "FAKE-ROTATED-9876543210-not-real";
-    const char *expect[] = { secret1, secret2 };
+    static char biggest[HEADER_FILE_LIMIT + 1];
+    memset(biggest, 'A', HEADER_FILE_LIMIT);
+    const char *expect[] = { secret1, secret2, biggest };
     int match_fd = -1;
     pid_t child = -1;
-    int port = start_header_peer(expect, 2, &match_fd, &child);
+    int port = start_header_peer(expect, 3, &match_fd, &child);
     CHECK(port > 0, "header peer started");
     if (port <= 0) return;
 
@@ -1694,17 +1712,22 @@ static void test_headers_from_file(void) {
     dup2(log_fd, STDERR_FILENO);
     log_set_level(LOG_DEBUG);
 
+    /* Each reason is copied out the moment it is produced: the next
+     * send() overwrites it. */
+    char reasons[3][512] = {{0}};
+
     errno = 0;
     int rc = send_init(t);
     int err = errno;
     CHECK(rc == -1 && err == EPROTO, "a missing credential file fails the request");
     const char *why = transport_http_last_error(t);
-    CHECK(why != NULL && strstr(why, path) != NULL && strstr(why, "X-Test") != NULL,
+    snprintf(reasons[0], sizeof(reasons[0]), "%s", why != NULL ? why : "");
+    CHECK(strstr(reasons[0], path) != NULL && strstr(reasons[0], "X-Test") != NULL,
           "the failure names the file and the header");
 
     char body[128];
     snprintf(body, sizeof(body), "  %s \n\n", secret1);   /* trimmed on read */
-    write_file(path, body);
+    write_cred(path, body, strlen(body));
     rc = send_init(t);
     CHECK(rc == 0, "the request succeeds once the file exists");
     char m = 0;
@@ -1713,20 +1736,33 @@ static void test_headers_from_file(void) {
     struct one_msg got = {0};
     transport_pump(t, capture_one, &got);
 
-    write_file(path, secret2);
+    write_cred(path, secret2, strlen(secret2));
     rc = send_init(t);
     CHECK(rc == 0, "rotated credential: request succeeds");
     m = 0;
     CHECK(read(match_fd, &m, 1) == 1 && m == 1, "the rotated value is sent");
 
-    write_file(path, "bad\nX-Injected: 1");
+    write_cred(path, biggest, HEADER_FILE_LIMIT);
+    rc = send_init(t);
+    CHECK(rc == 0, "a credential of exactly 4096 bytes is accepted");
+    m = 0;
+    CHECK(read(match_fd, &m, 1) == 1 && m == 1, "the 4096-byte value is sent whole");
+
+    write_cred(path, "bad\nX-Injected: 1", 17);
     errno = 0;
     rc = send_init(t);
     CHECK(rc == -1 && errno == EPROTO, "a value with a newline is refused");
-    write_file(path, "   \n");
+    why = transport_http_last_error(t);
+    snprintf(reasons[1], sizeof(reasons[1]), "%s", why != NULL ? why : "");
+    CHECK(strstr(reasons[1], "printable ASCII") != NULL, "the newline reason names the rule");
+
+    write_cred(path, "   \n", 4);
     errno = 0;
     rc = send_init(t);
     CHECK(rc == -1 && errno == EPROTO, "an empty credential file is refused");
+    why = transport_http_last_error(t);
+    snprintf(reasons[2], sizeof(reasons[2]), "%s", why != NULL ? why : "");
+    CHECK(strstr(reasons[2], "is empty") != NULL, "the empty-file reason says so");
 
     fflush(stderr);
     log_set_level(LOG_INFO);
@@ -1742,7 +1778,10 @@ static void test_headers_from_file(void) {
         CHECK(strstr(text, secret1) == NULL && strstr(text, secret2) == NULL,
               "no credential value is in the log");
     }
-    CHECK(why == NULL || strstr(why, secret1) == NULL, "the reason has no value");
+    for (int i = 0; i < 3; i++) {
+        CHECK(strstr(reasons[i], secret1) == NULL && strstr(reasons[i], secret2) == NULL,
+              "no reason carries a credential value");
+    }
     free(text);
 
     unlink(path);
@@ -1750,6 +1789,188 @@ static void test_headers_from_file(void) {
     close(match_fd);
     int st = 0;
     waitpid(child, &st, 0);
+}
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* One refused-credential-file case: the request fails with EPROTO
+ * before any connect (the port is closed, so a connect would be a
+ * different error), quickly, and the reason contains `want`. */
+static void refuse_case(const char *label, const char *path, const char *want) {
+    struct transport *t = transport_http_new("http://127.0.0.1:1/mcp");
+    transport_http_set_call_timeout(t, 1000);
+    struct transport_http_header hh[] = { { "X-Test", NULL, path } };
+    transport_http_set_headers(t, hh, 1);
+    transport_start(t);
+    long long t0 = mono_ms();
+    errno = 0;
+    int rc = send_init(t);
+    int err = errno;
+    long long took = mono_ms() - t0;
+    const char *why = transport_http_last_error(t);
+    char msg[160];
+    snprintf(msg, sizeof(msg), "%s: refused with EPROTO", label);
+    CHECK(rc == -1 && err == EPROTO, msg);
+    snprintf(msg, sizeof(msg), "%s: refused promptly, not after the tool timeout", label);
+    CHECK(took < 500, msg);
+    snprintf(msg, sizeof(msg), "%s: reason mentions \"%s\"", label, want);
+    CHECK(why != NULL && strstr(why, want) != NULL, msg);
+    transport_destroy(t);
+}
+
+/* Shape of the credential file: the transport refuses anything but a
+ * regular file with no group or other permission bits, owned by the
+ * caller, within the size limit and printable ASCII. */
+static void test_headers_from_file_refusals(void) {
+    /* mkdtemp is hidden under strict POSIX feature macros on macOS. */
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/tmp/mcpb-hdrdir-%ld", (long)getpid());
+    if (mkdir(dir, 0700) != 0) {
+        CHECK(0, "mkdir test directory");
+        return;
+    }
+    char p[256];
+
+    /* FIFO with no writer: open(2) without O_NONBLOCK would hold the
+     * request until a writer arrived. */
+    snprintf(p, sizeof(p), "%s/fifo", dir);
+    CHECK(mkfifo(p, 0600) == 0, "mkfifo");
+    refuse_case("FIFO", p, "not a regular file");
+
+    /* A directory. */
+    snprintf(p, sizeof(p), "%s/sub", dir);
+    CHECK(mkdir(p, 0700) == 0, "mkdir");
+    refuse_case("directory", p, "not a regular file");
+
+    /* Group- or other-accessible. The reason names the mode. */
+    snprintf(p, sizeof(p), "%s/loose", dir);
+    write_cred(p, "FAKE-not-real", 13);
+    chmod(p, 0644);
+    refuse_case("mode 0644", p, "mode 0644");
+    chmod(p, 0660);
+    refuse_case("mode 0660", p, "mode 0660");
+    chmod(p, 0604);
+    refuse_case("mode 0604", p, "mode 0604");
+    chmod(p, 0640);
+    refuse_case("mode 0640", p, "mode 0640");
+
+    /* One byte over the limit. */
+    static char big[HEADER_FILE_LIMIT + 1];
+    memset(big, 'A', sizeof(big));
+    snprintf(p, sizeof(p), "%s/big", dir);
+    write_cred(p, big, HEADER_FILE_LIMIT + 1);
+    refuse_case("4097 bytes", p, "larger than 4096");
+
+    /* A NUL inside the value. */
+    snprintf(p, sizeof(p), "%s/nul", dir);
+    write_cred(p, "abc\0def", 7);
+    refuse_case("embedded NUL", p, "printable ASCII");
+
+    /* A symlink to a loose file is judged by its target. */
+    char link[256];
+    snprintf(link, sizeof(link), "%s/link", dir);
+    snprintf(p, sizeof(p), "%s/loose", dir);
+    CHECK(symlink(p, link) == 0, "symlink");
+    refuse_case("symlink to a loose file", link, "mode 0640");
+
+    snprintf(p, sizeof(p), "%s/fifo", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/sub", dir);  rmdir(p);
+    snprintf(p, sizeof(p), "%s/loose", dir); unlink(p);
+    snprintf(p, sizeof(p), "%s/big", dir);   unlink(p);
+    snprintf(p, sizeof(p), "%s/nul", dir);   unlink(p);
+    unlink(link);
+    rmdir(dir);
+}
+
+/* A 401 or 403 is a refusal, not a lost session: it must not trigger
+ * the stale-session reinit (ESTALE), and the status and reason reach
+ * the agent through transport_http_last_error. */
+static void test_auth_refusal_is_not_stale(void) {
+    int port = -1;
+    for (int variant = 0; variant < 2; variant++) {
+        static const int status[] = { 401, 403 };
+        static const char *const reason[] = { "Unauthorized", "Forbidden" };
+        int pipefd[2];
+        if (pipe(pipefd) != 0) { CHECK(0, "pipe"); return; }
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pipefd[0]);
+            int srv = socket(AF_INET, SOCK_STREAM, 0);
+            int opt = 1;
+            setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            struct sockaddr_in addr = {0};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(0x7F000001);
+            if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) _exit(11);
+            if (listen(srv, 2) != 0) _exit(12);
+            socklen_t alen = sizeof(addr);
+            getsockname(srv, (struct sockaddr *)&addr, &alen);
+            uint32_t port_be = (uint32_t)addr.sin_port;
+            (void)write(pipefd[1], &port_be, sizeof(port_be));
+            /* First request: initialize, succeeds with a session id.
+             * Second: the refusal. */
+            for (int req = 0; req < 2; req++) {
+                int c = accept(srv, NULL, NULL);
+                if (c < 0) _exit(15);
+                char buf[8192];
+                size_t hdr_end = 0;
+                if (read_req_headers(c, buf, sizeof(buf), &hdr_end) != 0) _exit(16);
+                char resp[512];
+                int rn;
+                if (req == 0) {
+                    const char *json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+                    rn = snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        "MCP-Session-Id: sess-auth\r\n"
+                        "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                        strlen(json), json);
+                } else {
+                    rn = snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        status[variant], reason[variant]);
+                }
+                (void)write(c, resp, (size_t)rn);
+                close(c);
+            }
+            _exit(0);
+        }
+        close(pipefd[1]);
+        uint32_t port_be = 0;
+        if (read(pipefd[0], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+            CHECK(0, "auth peer port");
+            close(pipefd[0]);
+            kill(pid, SIGKILL);
+            waitpid(pid, NULL, 0);
+            return;
+        }
+        close(pipefd[0]);
+        port = (int)ntohs((uint16_t)port_be);
+        char url[64];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+        struct transport *t = transport_http_new(url);
+        transport_http_set_call_timeout(t, 2000);
+        transport_start(t);
+        CHECK(send_init(t) == 0, "auth: initialize succeeds and captures a session");
+        struct one_msg got = {0};
+        transport_pump(t, capture_one, &got);
+        errno = 0;
+        int rc = send_init(t);
+        int err = errno;
+        char want[32];
+        snprintf(want, sizeof(want), "HTTP %d %s", status[variant], reason[variant]);
+        const char *why = transport_http_last_error(t);
+        CHECK(rc == -1 && err == EPROTO,
+              "a 401/403 with a live session is EPROTO, not ESTALE (no reinit)");
+        CHECK(why != NULL && strstr(why, want) != NULL,
+              "the status and reason are surfaced");
+        transport_destroy(t);
+        int st = 0;
+        waitpid(pid, &st, 0);
+    }
 }
 
 static void test_connection_refused(void) {
@@ -1790,6 +2011,8 @@ int main(void) {
     test_session_id_is_not_logged();
     test_session_id_outside_visible_ascii_is_rejected();
     test_headers_from_file();
+    test_headers_from_file_refusals();
+    test_auth_refusal_is_not_stale();
     test_connection_refused();
     test_round_trip();
     test_payload_sizes();
