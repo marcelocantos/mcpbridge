@@ -12,7 +12,12 @@
     "a case here without fixing both validators turns the build red.",
     "",
     "docs/config-schema.md is the prose reference; this corpus is its",
-    "executable counterpart."
+    "executable counterpart.",
+    "",
+    "Both runners load each fixture from disk through the real loader. A",
+    "case with \"pad_to\": N is first padded with trailing spaces to exactly",
+    "N bytes in a scratch file, which keeps the megabyte file-size boundary",
+    "cases out of the repository."
   ],
   "cases": [
     {
@@ -319,6 +324,624 @@
       "file": "http-url-path-query.json",
       "valid": true,
       "why": "a query after a path is part of the request target"
+    },
+    {
+      "file": "key-case-schema.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-case-name.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-case-command.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-case-args.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-case-url.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-case-tool-call-timeout-ms.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-case-headers.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-case-headers-from-file.json",
+      "valid": false,
+      "why": "a key that differs from a field name only in letter case is refused, not silently ignored or matched"
+    },
+    {
+      "file": "key-unknown-similar.json",
+      "valid": true,
+      "why": "an unknown key that is not a case-variant of a field is ignored"
+    },
+    {
+      "file": "key-long-s-schema.json",
+      "valid": true,
+      "why": "a non-ASCII look-alike of a field name (long s) is just an unknown key; Go struct decoding used to fold it onto \"schema\""
+    },
+    {
+      "file": "key-kelvin-unknown.json",
+      "valid": true,
+      "why": "the Kelvin sign does not fold onto k; the key is unknown and ignored"
+    },
+    {
+      "file": "key-dup-via-escape.json",
+      "valid": false,
+      "why": "keys are compared after decoding escapes, so \"na\\u006de\" repeats \"name\""
+    },
+    {
+      "file": "schema-float-2-0.json",
+      "valid": false,
+      "why": "schema: a fraction is not an integer, even when the value is whole"
+    },
+    {
+      "file": "schema-float-2-9.json",
+      "valid": false,
+      "why": "schema: the wrapper used to truncate 2.9 to 2"
+    },
+    {
+      "file": "schema-exp-2e0.json",
+      "valid": false,
+      "why": "schema: an exponent is not a plain integer"
+    },
+    {
+      "file": "schema-leading-zero.json",
+      "valid": false,
+      "why": "schema: 02 is not JSON; the wrapper used to read it as 2"
+    },
+    {
+      "file": "schema-string.json",
+      "valid": false,
+      "why": "schema: a string is not an integer"
+    },
+    {
+      "file": "schema-negative.json",
+      "valid": false,
+      "why": "schema: no such schema version"
+    },
+    {
+      "file": "schema-true.json",
+      "valid": false,
+      "why": "schema: a boolean is not an integer"
+    },
+    {
+      "file": "schema-null.json",
+      "valid": false,
+      "why": "schema: null means absent, and schema is required"
+    },
+    {
+      "file": "schema-ten-digits.json",
+      "valid": false,
+      "why": "schema: a number may have at most 9 digits"
+    },
+    {
+      "file": "schema-array.json",
+      "valid": false,
+      "why": "schema: an array is not an integer"
+    },
+    {
+      "file": "unknown-field-float.json",
+      "valid": false,
+      "why": "every number in a config must be a plain integer, in unknown fields too (one rule for the whole file)"
+    },
+    {
+      "file": "unknown-field-integers.json",
+      "valid": true,
+      "why": "plain integers in unknown fields are fine, negative and zero included"
+    },
+    {
+      "file": "type-command-number.json",
+      "valid": false,
+      "why": "command must be a string even when url is the backend"
+    },
+    {
+      "file": "type-url-number.json",
+      "valid": false,
+      "why": "url must be a string even when command is the backend"
+    },
+    {
+      "file": "type-name-number.json",
+      "valid": false,
+      "why": "name must be a string"
+    },
+    {
+      "file": "type-name-array.json",
+      "valid": false,
+      "why": "name must be a string"
+    },
+    {
+      "file": "type-args-string.json",
+      "valid": false,
+      "why": "args must be an array"
+    },
+    {
+      "file": "type-args-null-element.json",
+      "valid": false,
+      "why": "an args element must be a string; null is not one"
+    },
+    {
+      "file": "type-args-number-element.json",
+      "valid": false,
+      "why": "an args element must be a string"
+    },
+    {
+      "file": "type-args-object.json",
+      "valid": false,
+      "why": "args must be an array"
+    },
+    {
+      "file": "type-args-wrong-type-on-url.json",
+      "valid": false,
+      "why": "args is type-checked even though a url backend does not use it"
+    },
+    {
+      "file": "type-headers-array.json",
+      "valid": false,
+      "why": "headers must be an object"
+    },
+    {
+      "file": "type-headers-value-number.json",
+      "valid": false,
+      "why": "a header value must be a string"
+    },
+    {
+      "file": "type-headers-from-file-value-null.json",
+      "valid": false,
+      "why": "a header path must be a string; null is not one"
+    },
+    {
+      "file": "type-headers-wrong-type-on-stdio.json",
+      "valid": false,
+      "why": "headers on a command backend is refused, whatever its type"
+    },
+    {
+      "file": "type-timeout-string.json",
+      "valid": false,
+      "why": "the timeout must be an integer; the daemon used not to look"
+    },
+    {
+      "file": "type-timeout-negative.json",
+      "valid": false,
+      "why": "the timeout cannot be negative; the daemon used not to look"
+    },
+    {
+      "file": "type-timeout-float.json",
+      "valid": false,
+      "why": "the timeout must be a plain integer"
+    },
+    {
+      "file": "type-timeout-ten-digits.json",
+      "valid": false,
+      "why": "a number may have at most 9 digits"
+    },
+    {
+      "file": "type-timeout-bool.json",
+      "valid": false,
+      "why": "the timeout must be an integer"
+    },
+    {
+      "file": "type-timeout-zero.json",
+      "valid": true,
+      "why": "zero means no per-call timeout"
+    },
+    {
+      "file": "type-timeout-minus-zero.json",
+      "valid": true,
+      "why": "-0 is the integer 0"
+    },
+    {
+      "file": "type-timeout-max.json",
+      "valid": true,
+      "why": "the largest number a config may hold"
+    },
+    {
+      "file": "type-timeout-null.json",
+      "valid": true,
+      "why": "null means absent"
+    },
+    {
+      "file": "type-command-null-with-url.json",
+      "valid": true,
+      "why": "null means absent"
+    },
+    {
+      "file": "type-command-empty-with-url.json",
+      "valid": true,
+      "why": "an empty string means absent, as before"
+    },
+    {
+      "file": "type-url-null-with-command.json",
+      "valid": true,
+      "why": "null means absent"
+    },
+    {
+      "file": "type-args-on-url.json",
+      "valid": true,
+      "why": "well-typed args on a url backend is ignored"
+    },
+    {
+      "file": "type-args-null.json",
+      "valid": true,
+      "why": "null means absent"
+    },
+    {
+      "file": "type-args-empty.json",
+      "valid": true,
+      "why": "no extra arguments"
+    },
+    {
+      "file": "bytes-bom.json",
+      "valid": false,
+      "why": "a UTF-8 byte-order mark before the object; the wrapper used to skip it"
+    },
+    {
+      "file": "bytes-vt-between-tokens.json",
+      "valid": false,
+      "why": "a vertical tab is not JSON whitespace; the wrapper used to skip it"
+    },
+    {
+      "file": "bytes-ff-between-tokens.json",
+      "valid": false,
+      "why": "a form feed is not JSON whitespace"
+    },
+    {
+      "file": "bytes-soh-between-tokens.json",
+      "valid": false,
+      "why": "byte 0x01 is not JSON whitespace"
+    },
+    {
+      "file": "bytes-vt-trailing.json",
+      "valid": false,
+      "why": "a vertical tab after the object"
+    },
+    {
+      "file": "bytes-nbsp-between-tokens.json",
+      "valid": false,
+      "why": "a no-break space is not JSON whitespace"
+    },
+    {
+      "file": "bytes-tab-cr-lf-between-tokens.json",
+      "valid": true,
+      "why": "space, tab, CR and LF are the JSON whitespace"
+    },
+    {
+      "file": "bytes-top-level-array.json",
+      "valid": false,
+      "why": "the file must hold one object"
+    },
+    {
+      "file": "bytes-top-level-number.json",
+      "valid": false,
+      "why": "the file must hold one object"
+    },
+    {
+      "file": "bytes-empty-file.json",
+      "valid": false,
+      "why": "an empty file is not a config"
+    },
+    {
+      "file": "bytes-whitespace-only.json",
+      "valid": false,
+      "why": "whitespace is not a config"
+    },
+    {
+      "file": "bytes-two-objects.json",
+      "valid": false,
+      "why": "one object, not two"
+    },
+    {
+      "file": "bytes-trailing-comma.json",
+      "valid": false,
+      "why": "a trailing comma is not JSON"
+    },
+    {
+      "file": "bytes-single-quotes.json",
+      "valid": false,
+      "why": "single-quoted strings are not JSON"
+    },
+    {
+      "file": "bytes-comment.json",
+      "valid": false,
+      "why": "comments are not JSON"
+    },
+    {
+      "file": "bytes-literal-case.json",
+      "valid": false,
+      "why": "literals are lower case"
+    },
+    {
+      "file": "bytes-plus-number.json",
+      "valid": false,
+      "why": "a leading + is not JSON"
+    },
+    {
+      "file": "bytes-bare-minus.json",
+      "valid": false,
+      "why": "a bare minus is not a number"
+    },
+    {
+      "file": "bytes-hex-number.json",
+      "valid": false,
+      "why": "hex is not JSON"
+    },
+    {
+      "file": "string-lone-high-surrogate.json",
+      "valid": false,
+      "why": "a high surrogate escape with no low one after it"
+    },
+    {
+      "file": "string-lone-low-surrogate.json",
+      "valid": false,
+      "why": "a low surrogate escape on its own"
+    },
+    {
+      "file": "string-high-surrogate-then-letter.json",
+      "valid": false,
+      "why": "a high surrogate must be followed by a low surrogate escape"
+    },
+    {
+      "file": "string-high-surrogate-then-high.json",
+      "valid": false,
+      "why": "two high surrogates are not a pair"
+    },
+    {
+      "file": "string-surrogate-pair.json",
+      "valid": true,
+      "why": "a proper surrogate pair is one character"
+    },
+    {
+      "file": "string-lone-surrogate-in-key.json",
+      "valid": false,
+      "why": "the string rules hold for keys too"
+    },
+    {
+      "file": "string-invalid-utf8-key.json",
+      "valid": false,
+      "why": "a key with a byte that is not UTF-8"
+    },
+    {
+      "file": "string-invalid-utf8-value.json",
+      "valid": false,
+      "why": "a value with a byte that is not UTF-8"
+    },
+    {
+      "file": "string-truncated-utf8.json",
+      "valid": false,
+      "why": "a multi-byte sequence cut short by the closing quote"
+    },
+    {
+      "file": "string-overlong-utf8.json",
+      "valid": false,
+      "why": "an overlong encoding (C0 80) is not UTF-8"
+    },
+    {
+      "file": "string-utf8-encoded-surrogate.json",
+      "valid": false,
+      "why": "a surrogate encoded directly (ED A0 80) is not UTF-8"
+    },
+    {
+      "file": "string-utf8-past-max.json",
+      "valid": false,
+      "why": "a code point past U+10FFFF (F4 90 80 80) is not UTF-8"
+    },
+    {
+      "file": "string-utf8-valid.json",
+      "valid": true,
+      "why": "well-formed 2, 3 and 4 byte UTF-8, and U+FFFD itself"
+    },
+    {
+      "file": "string-raw-del.json",
+      "valid": true,
+      "why": "DEL is not a control byte to JSON; both parsers keep it"
+    },
+    {
+      "file": "string-unknown-escape.json",
+      "valid": false,
+      "why": "\\x is not a JSON escape"
+    },
+    {
+      "file": "string-bad-hex-escape.json",
+      "valid": false,
+      "why": "a \\u escape needs four hex digits"
+    },
+    {
+      "file": "string-short-hex-escape.json",
+      "valid": false,
+      "why": "a \\u escape cut short by the closing quote"
+    },
+    {
+      "file": "string-all-escapes.json",
+      "valid": true,
+      "why": "every escape JSON defines"
+    },
+    {
+      "file": "string-unclosed.json",
+      "valid": false,
+      "why": "a string that never closes"
+    },
+    {
+      "file": "string-nul-escape-in-key.json",
+      "valid": false,
+      "why": "a NUL escape in a key"
+    },
+    {
+      "file": "nesting-64.json",
+      "valid": true,
+      "why": "64 levels of nesting is the limit"
+    },
+    {
+      "file": "nesting-65.json",
+      "valid": false,
+      "why": "65 levels is one too many"
+    },
+    {
+      "file": "nesting-1000.json",
+      "valid": false,
+      "why": "far past the limit (the wrapper's parser used to allow 1000)"
+    },
+    {
+      "file": "nesting-1001.json",
+      "valid": false,
+      "why": "the depth at which only the daemon used to accept"
+    },
+    {
+      "file": "nesting-objects-65.json",
+      "valid": false,
+      "why": "the limit counts objects and arrays alike"
+    },
+    {
+      "file": "size-exactly-1mib.json",
+      "valid": true,
+      "why": "a file of exactly 1048576 bytes is read (the wrapper used to refuse from 1048575)",
+      "pad_to": 1048576
+    },
+    {
+      "file": "size-1mib-minus-1.json",
+      "valid": true,
+      "why": "one byte under the cap",
+      "pad_to": 1048575
+    },
+    {
+      "file": "size-1mib-plus-1.json",
+      "valid": false,
+      "why": "one byte over the cap",
+      "pad_to": 1048577
+    },
+    {
+      "file": "http-url2-bracketed-ipv4.json",
+      "valid": false,
+      "why": "brackets are for the IPv6 literal only"
+    },
+    {
+      "file": "http-url2-bracketed-localhost.json",
+      "valid": false,
+      "why": "brackets are for the IPv6 literal only"
+    },
+    {
+      "file": "http-url2-bare-ipv6.json",
+      "valid": false,
+      "why": "an IPv6 literal must be bracketed"
+    },
+    {
+      "file": "http-url2-bare-ipv6-port.json",
+      "valid": false,
+      "why": "an IPv6 literal must be bracketed"
+    },
+    {
+      "file": "http-url2-bracket-unterminated.json",
+      "valid": false,
+      "why": "the bracket never closes"
+    },
+    {
+      "file": "http-url2-bracket-then-text.json",
+      "valid": false,
+      "why": "only a port or a path may follow the host"
+    },
+    {
+      "file": "http-url2-bracket-long-ipv6-loopback.json",
+      "valid": false,
+      "why": "one spelling of the IPv6 loopback, the one the transport connects to"
+    },
+    {
+      "file": "http-url2-upper-host.json",
+      "valid": false,
+      "why": "the host is matched exactly"
+    },
+    {
+      "file": "http-url2-host-trailing-dot.json",
+      "valid": false,
+      "why": "the host is matched exactly"
+    },
+    {
+      "file": "http-url2-ipv4-other-loopback.json",
+      "valid": false,
+      "why": "only 127.0.0.1 of the loopback block"
+    },
+    {
+      "file": "http-url2-path-255.json",
+      "valid": true,
+      "why": "a path of 255 bytes is the longest the transport holds"
+    },
+    {
+      "file": "http-url2-path-256.json",
+      "valid": false,
+      "why": "a path of 256 bytes used to pass both validators and fail in the transport"
+    },
+    {
+      "file": "http-url2-query-256.json",
+      "valid": false,
+      "why": "the query counts toward the 255-byte path"
+    },
+    {
+      "file": "http-url2-port-leading-zeros.json",
+      "valid": true,
+      "why": "up to five digits, leading zeros allowed"
+    },
+    {
+      "file": "http-url2-port-six-digits.json",
+      "valid": false,
+      "why": "at most five digits"
+    },
+    {
+      "file": "http-url2-port-then-query.json",
+      "valid": false,
+      "why": "a query needs a path before it"
+    },
+    {
+      "file": "http-url2-port-only.json",
+      "valid": true,
+      "why": "no path means /"
+    },
+    {
+      "file": "http-url2-ipv6-port-only.json",
+      "valid": true,
+      "why": "bracketed IPv6 loopback, port, no path"
+    },
+    {
+      "file": "http-url2-fragment.json",
+      "valid": true,
+      "why": "whatever follows the first / is the path"
+    },
+    {
+      "file": "http-url2-query-user.json",
+      "valid": true,
+      "why": "a query after the path is kept and sent"
+    },
+    {
+      "file": "http-url2-userinfo-password.json",
+      "valid": false,
+      "why": "a userinfo is not a loopback host"
+    },
+    {
+      "file": "http-url2-userinfo-token.json",
+      "valid": false,
+      "why": "a userinfo is not a loopback host"
+    },
+    {
+      "file": "http-url2-double-slash-host.json",
+      "valid": false,
+      "why": "no host"
+    },
+    {
+      "file": "http-url2-scheme-only.json",
+      "valid": false,
+      "why": "no host"
     }
   ]
 }

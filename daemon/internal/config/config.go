@@ -105,39 +105,155 @@ const migrationHintV1 = `Schema v1 is no longer supported. Migrate by:
   or "url": "http://localhost:PORT/path" for HTTP servers.
 The file's existing "name" field is unchanged. See docs/config-schema.md.`
 
+// fieldType is the JSON type a config field must have.
+type fieldType int
+
+const (
+	fieldInt fieldType = iota
+	fieldString
+	fieldStringArray
+	fieldStringMap
+)
+
+// knownFields is every field the schema defines, with its JSON type.
+// Mirrors known_fields in wrapper/src/config.c. Two rules follow from
+// the table and hold for every field, on both sides:
+//
+//   - a field that is present and not null must have exactly this
+//     type, whether or not the chosen backend uses it;
+//   - a key that differs from a field name only in letter case is
+//     refused. Keys are matched exactly, so "URL" would otherwise be
+//     an unknown key, silently ignored.
+//
+// Any other unknown key is ignored.
+var knownFields = []struct {
+	key      string
+	typ      fieldType
+	typeName string
+}{
+	{"schema", fieldInt, "an integer"},
+	{"name", fieldString, "a string"},
+	{"command", fieldString, "a string"},
+	{"args", fieldStringArray, "an array of strings"},
+	{"url", fieldString, "a string"},
+	{"tool_call_timeout_ms", fieldInt, "an integer"},
+	{"headers", fieldStringMap, "an object of header name to string"},
+	{"headers_from_file", fieldStringMap, "an object of header name to string"},
+}
+
+// asciiCIEq is ASCII-only case-insensitive equality. strings.EqualFold
+// would also fold non-ASCII letters (the Kelvin sign onto "k"), which
+// the wrapper does not.
+func asciiCIEq(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func fieldTypeOK(v any, typ fieldType) bool {
+	switch typ {
+	case fieldInt:
+		// strictJSONCheck has already refused every number that is
+		// not a plain integer.
+		_, ok := v.(json.Number)
+		return ok
+	case fieldString:
+		_, ok := v.(string)
+		return ok
+	case fieldStringArray:
+		arr, ok := v.([]any)
+		if !ok {
+			return false
+		}
+		for _, e := range arr {
+			if _, ok := e.(string); !ok {
+				return false
+			}
+		}
+		return true
+	case fieldStringMap:
+		m, ok := v.(map[string]any)
+		if !ok {
+			return false
+		}
+		for _, e := range m {
+			if _, ok := e.(string); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// fieldsOK applies the two table rules to the top-level object.
+func fieldsOK(path string, root map[string]any) error {
+	for key, v := range root {
+		for _, f := range knownFields {
+			if key == f.key {
+				if v != nil && !fieldTypeOK(v, f.typ) {
+					return fmt.Errorf("%s: %q must be %s", path, f.key, f.typeName)
+				}
+			} else if asciiCIEq(key, f.key) {
+				return fmt.Errorf("%s: a key differs from %q only in letter case; keys are case-sensitive", path, f.key)
+			}
+		}
+	}
+	return nil
+}
+
 // ParseBytes parses one file's bytes into a validated Config. The
 // `path` parameter is used for error messages and stored on the
 // returned Config; it is not required to point at a real file.
+//
+// The steps and their order mirror config_load in wrapper/src/config.c;
+// testdata/config-validation pins the two to the same verdicts.
 func ParseBytes(path string, data []byte) (*Config, error) {
-	var c Config
-	if err := json.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
+	// Refuse anything outside the strict subset before encoding/json
+	// sees it (see strict.go).
+	if err := strictJSONCheck(data); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	c.Path = path
+	if dup, err := hasDuplicateKey(data); err != nil {
+		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
+	} else if dup {
+		return nil, fmt.Errorf("%s: a key appears more than once in one object", path)
+	}
 
-	// Shape checks shared with the wrapper's validator (config.c).
-	// Each closes a place where the two parsers answered differently
-	// for the same bytes; testdata/config-validation pins them.
-	if !stringBytesOK(data) {
-		return nil, fmt.Errorf("%s: a string holds a NUL escape or a raw control byte", path)
-	}
-	if key, err := firstDuplicateKey(data); err != nil {
-		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
-	} else if key != "" {
-		return nil, fmt.Errorf("%s: key %q appears more than once in one object", path, key)
-	}
-	var presence struct {
-		Headers         json.RawMessage `json:"headers"`
-		HeadersFromFile json.RawMessage `json:"headers_from_file"`
-	}
-	if err := json.Unmarshal(data, &presence); err != nil {
+	// Decode into a plain map, never into the Config struct: struct
+	// decoding matches keys case-insensitively (and folds some
+	// non-ASCII letters), and quietly accepts null for any type.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var root map[string]any
+	if err := dec.Decode(&root); err != nil {
 		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
 	}
-	c.hasHeaderKeys = isPresent(presence.Headers) || isPresent(presence.HeadersFromFile)
+	if err := fieldsOK(path, root); err != nil {
+		return nil, err
+	}
 
-	if c.Schema == 0 {
+	// fieldsOK has checked the type of every field that is present, so
+	// from here a field is either absent (or null) or well typed.
+	c := Config{Path: path}
+	schema, ok := root["schema"].(json.Number)
+	if !ok {
 		return nil, fmt.Errorf("%s: missing required field \"schema\"", path)
 	}
+	c.Schema, _ = strconv.Atoi(schema.String())
 	if c.Schema == 1 {
 		return nil, fmt.Errorf("%s: schema v1 is not supported.\n%s",
 			path, migrationHintV1)
@@ -148,15 +264,47 @@ func ParseBytes(path string, data []byte) (*Config, error) {
 			path, c.Schema, SchemaVersion)
 	}
 
+	c.Name, _ = root["name"].(string)
 	if c.Name == "" {
 		return nil, fmt.Errorf("%s: missing required field \"name\"", path)
 	}
+
+	if timeout, ok := root["tool_call_timeout_ms"].(json.Number); ok {
+		if n, _ := strconv.Atoi(timeout.String()); n < 0 {
+			return nil, fmt.Errorf("%s: \"tool_call_timeout_ms\" must be a non-negative integer", path)
+		}
+	}
+
+	c.Command, _ = root["command"].(string)
+	c.URL, _ = root["url"].(string)
+	if args, ok := root["args"].([]any); ok {
+		for _, a := range args {
+			c.Args = append(c.Args, a.(string))
+		}
+	}
+	c.Headers = stringMap(root["headers"])
+	c.HeadersFromFile = stringMap(root["headers_from_file"])
+	c.hasHeaderKeys = root["headers"] != nil || root["headers_from_file"] != nil
 
 	if err := validateConnection(path, &c); err != nil {
 		return nil, err
 	}
 
 	return &c, nil
+}
+
+// stringMap converts a field fieldsOK has passed as fieldStringMap.
+// Nil for an absent or null field.
+func stringMap(v any) map[string]string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, e := range m {
+		out[k] = e.(string)
+	}
+	return out
 }
 
 // validateConnection enforces exactly-one-of {Command, URL}, expands
@@ -267,53 +415,56 @@ func validateHeaders(path string, c *Config) error {
 	return nil
 }
 
-// URL byte and port limits; mirror validate_url in wrapper/src/config.c.
+// URL byte, port and path limits; mirror wrapper/src/url.c.
 const (
 	urlByteMaxBanned = 0x20 // space and every control byte
 	urlByteDEL       = 0x7f
 	urlPortMax       = 65535
 	urlPortMaxDigits = 5
+	urlPathMax       = 255
 )
 
-// validateURL accepts only plain http:// to a loopback host, with an
-// optional 1..65535 port and path, and no space or control byte. It
-// follows the wrapper's grammar rather than net/url so the two cannot
-// disagree: net/url accepts a userinfo, a bare query, an upper-case
-// scheme, an empty port and a space in the path, and lowercases the
-// scheme. Error messages never repeat the raw URL.
+// urlHosts are the only host spellings accepted. Brackets are for the
+// IPv6 literal only: "[127.0.0.1]", "[localhost]" and a bare "::1" are
+// refused.
+var urlHosts = []string{"localhost", "127.0.0.1", "[::1]"}
+
+// validateURL mirrors mcpb_url_parse in wrapper/src/url.c, which is
+// also the parser the wrapper's HTTP transport connects with:
+//
+//	url  = "http://" host [ ":" port ] [ path ]
+//	host = "localhost" | "127.0.0.1" | "[::1]"
+//	port = 1 to 5 digits, value 1..65535
+//	path = "/" then anything, query included; at most 255 bytes
+//
+// with no space, control byte or DEL anywhere. It does not use net/url,
+// which accepts a userinfo, a bare query, an upper-case scheme, an
+// empty port and a space in the path. Error messages give the reason
+// only, never any part of the URL: a refused URL may hold a credential.
 func validateURL(path, raw string) error {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] <= urlByteMaxBanned || raw[i] == urlByteDEL {
-			return fmt.Errorf("%s: url has a space or control byte at offset %d", path, i)
+			return fmt.Errorf("%s: url has a space or control byte", path)
 		}
 	}
 	const prefix = "http://"
 	if !strings.HasPrefix(raw, prefix) {
-		return fmt.Errorf("%s: url scheme must be http; https and remote hosts are out of scope for v1", path)
+		return fmt.Errorf("%s: url scheme must be http (lower case); https and remote hosts are out of scope for v1", path)
 	}
 	rest := raw[len(prefix):]
-	var host, after string
-	if strings.HasPrefix(rest, "[") {
-		end := strings.IndexByte(rest, ']')
-		if end < 0 {
-			return fmt.Errorf("%s: url has an unterminated '[' in the host", path)
+	after, found := "", false
+	for _, h := range urlHosts {
+		if tail, ok := strings.CutPrefix(rest, h); ok &&
+			(tail == "" || tail[0] == ':' || tail[0] == '/') {
+			after, found = tail, true
+			break
 		}
-		host, after = rest[1:end], rest[end+1:]
-		if after != "" && after[0] != ':' && after[0] != '/' {
-			return fmt.Errorf("%s: unexpected text after the bracketed host in the url", path)
-		}
-	} else {
-		end := strings.IndexAny(rest, ":/")
-		if end < 0 {
-			end = len(rest)
-		}
-		host, after = rest[:end], rest[end:]
 	}
-	if host == "" {
-		return fmt.Errorf("%s: url missing host", path)
-	}
-	if !isLoopback(host) {
-		return fmt.Errorf("%s: url host must be loopback (localhost / 127.0.0.1 / ::1); got %q", path, host)
+	if !found {
+		if rest == "" || rest[0] == ':' || rest[0] == '/' {
+			return fmt.Errorf("%s: url missing host", path)
+		}
+		return fmt.Errorf("%s: url host must be loopback: localhost, 127.0.0.1 or [::1]", path)
 	}
 	if strings.HasPrefix(after, ":") {
 		digits := after[1:]
@@ -323,76 +474,39 @@ func validateURL(path, raw string) error {
 		port, err := strconv.Atoi(digits)
 		if digits == "" || len(digits) > urlPortMaxDigits || err != nil ||
 			strings.Trim(digits, "0123456789") != "" || port < 1 || port > urlPortMax {
-			return fmt.Errorf("%s: url has an invalid port", path)
+			return fmt.Errorf("%s: url has an invalid port (1 to 65535)", path)
 		}
+		after = after[1+len(digits):]
+	}
+	if len(after) > urlPathMax {
+		return fmt.Errorf("%s: url path is longer than %d bytes", path, urlPathMax)
 	}
 	return nil
 }
 
-func isPresent(raw json.RawMessage) bool {
-	return len(raw) > 0 && string(raw) != "null"
+// hasDuplicateKey reports whether any object in the document repeats a
+// key. The wrapper's parser answers a lookup with the first copy and
+// Go's with the last; rejecting duplicates leaves one answer. Keys are
+// compared exactly, as decoded. strictJSONCheck has already bounded the
+// nesting, so the recursion is bounded too.
+func hasDuplicateKey(data []byte) (bool, error) {
+	return dupWalk(json.NewDecoder(bytes.NewReader(data)))
 }
 
-// stringBytesOK reports whether no string in the document holds a
-// \u0000 escape or a raw control byte. The wrapper's JSON parser would
-// truncate the first at the NUL and accepts the second, where Go's
-// rejects it; neither validator accepts either. Mirrors
-// string_bytes_ok in wrapper/src/config.c.
-func stringBytesOK(data []byte) bool {
-	inString := false
-	for i := 0; i < len(data); i++ {
-		b := data[i]
-		if !inString {
-			if b == '"' {
-				inString = true
-			}
-			continue
-		}
-		if b < 0x20 {
-			return false
-		}
-		switch b {
-		case '"':
-			inString = false
-		case '\\':
-			if i+5 < len(data) && data[i+1] == 'u' && string(data[i+2:i+6]) == "0000" {
-				return false
-			}
-			i++
-		}
-	}
-	return true
-}
-
-// maxJSONDepth matches the wrapper's JSON parser nesting limit.
-const maxJSONDepth = 1000
-
-// firstDuplicateKey returns the first key repeated within one object
-// anywhere in the document, or "". The wrapper's parser answers a
-// lookup with the first copy and Go's with the last; rejecting
-// duplicates leaves one answer. The data is already valid JSON.
-func firstDuplicateKey(data []byte) (string, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	return dupWalk(dec, 0)
-}
-
-func dupWalk(dec *json.Decoder, depth int) (string, error) {
-	if depth > maxJSONDepth {
-		return "", errors.New("nesting too deep")
-	}
+func dupWalk(dec *json.Decoder) (bool, error) {
 	tok, err := dec.Token()
 	if err != nil {
-		return "", err
+		return false, err
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
-		return "", nil
+		return false, nil
 	}
 	switch delim {
 	case '[':
 		for dec.More() {
-			if key, err := dupWalk(dec, depth+1); err != nil || key != "" {
-				return key, err
+			if dup, err := dupWalk(dec); err != nil || dup {
+				return dup, err
 			}
 		}
 	case '{':
@@ -400,28 +514,20 @@ func dupWalk(dec *json.Decoder, depth int) (string, error) {
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
-				return "", err
+				return false, err
 			}
 			key, _ := keyTok.(string)
 			if seen[key] {
-				return key, nil
+				return true, nil
 			}
 			seen[key] = true
-			if dupKey, err := dupWalk(dec, depth+1); err != nil || dupKey != "" {
-				return dupKey, err
+			if dup, err := dupWalk(dec); err != nil || dup {
+				return dup, err
 			}
 		}
 	}
 	_, err = dec.Token() // closing delimiter
-	return "", err
-}
-
-func isLoopback(host string) bool {
-	switch host {
-	case "localhost", "127.0.0.1", "::1":
-		return true
-	}
-	return false
+	return false, err
 }
 
 // ParseFile reads and parses one config file.

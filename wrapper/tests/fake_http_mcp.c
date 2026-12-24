@@ -17,7 +17,11 @@
  *   --require-header NAME=VALUE
  *                answer HTTP 401 to any request that does not carry
  *                that header with exactly that value (the shape of
- *                spyder's X-Spyder-Local-Auth gate).
+ *                spyder's X-Spyder-Local-Auth gate). The 401 hands the
+ *                value it did receive straight back, in the reason
+ *                phrase, a response header and the body, the way a
+ *                careless upstream does; the wrapper must not pass any
+ *                of it on.
  *   -v           verbose (stderr).
  *
  * After `listen` succeeds, the bound port is printed to stdout so a
@@ -65,7 +69,12 @@ static char garbage_method[64] = "";
 static char require_name[64]  = "";
 static char require_value[256] = "";
 
-static int has_required_header(const char *hdrs, size_t n) {
+/* Returns 1 when the required header is present with the required
+ * value. Otherwise 0, with the value that was sent (or "none") in
+ * `got`. */
+static int has_required_header(const char *hdrs, size_t n,
+                               char *got, size_t got_cap) {
+    snprintf(got, got_cap, "none");
     size_t nlen = strlen(require_name);
     const char *p = hdrs;
     const char *end = hdrs + n;
@@ -82,6 +91,7 @@ static int has_required_header(const char *hdrs, size_t n) {
              && memcmp(v, require_value, (size_t)(ve - v)) == 0) {
                 return 1;
             }
+            snprintf(got, got_cap, "%.*s", (int)(ve - v), v);
         }
         p = eol + 1;
     }
@@ -317,19 +327,24 @@ static void serve_one(int cfd) {
     char incoming_sid[64];
     parse_session_id(hbuf, hend, incoming_sid, sizeof(incoming_sid));
 
-    if (require_name[0] != '\0' && !has_required_header(hbuf, hend)) {
+    char got[256];
+    if (require_name[0] != '\0'
+     && !has_required_header(hbuf, hend, got, sizeof(got))) {
         logv("response: 401 (required header %s missing or wrong)", require_name);
-        const char err_body[] = "Unauthorized";
-        char hdr[256];
+        char err_body[512];
+        int bn = snprintf(err_body, sizeof(err_body),
+                          "Unauthorized: bad token %s", got);
+        char hdr[1024];
         int hn = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 401 Unauthorized\r\n"
+            "HTTP/1.1 401 bad token %s\r\n"
+            "WWW-Authenticate: Bearer error=\"%s\"\r\n"
             "Content-Type: text/plain\r\n"
-            "Content-Length: %zu\r\n"
+            "Content-Length: %d\r\n"
             "Connection: close\r\n"
             "\r\n",
-            sizeof(err_body) - 1);
+            got, got, bn);
         write_all(cfd, hdr, (size_t)hn);
-        write_all(cfd, err_body, sizeof(err_body) - 1);
+        write_all(cfd, err_body, (size_t)bn);
         return;
     }
 

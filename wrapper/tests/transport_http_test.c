@@ -602,6 +602,35 @@ static void test_bad_url(void) {
     CHECK(t == NULL, "a space in the url rejected");
     t = transport_http_new("http://127.0.0.1:1/m\177cp");
     CHECK(t == NULL, "DEL in the url rejected");
+
+    /* The transport parses with the function the config validator
+     * uses, so these mirror corpus cases rather than define anything. */
+    t = transport_http_new("http://[::1]:9000/mcp");
+    CHECK(t != NULL, "bracketed IPv6 loopback accepted");
+    if (t) transport_destroy(t);
+    t = transport_http_new("http://[127.0.0.1]:9000/mcp");
+    CHECK(t == NULL, "brackets around an IPv4 address rejected");
+    t = transport_http_new("http://[localhost]/mcp");
+    CHECK(t == NULL, "brackets around a name rejected");
+    t = transport_http_new("http://::1/mcp");
+    CHECK(t == NULL, "an unbracketed IPv6 literal rejected");
+    t = transport_http_new("http://user:pw@localhost/mcp");
+    CHECK(t == NULL, "a userinfo rejected");
+
+    char url[512];
+    char path[300];
+    memset(path, 'a', sizeof(path));
+    path[0] = '/';
+    path[255] = '\0';
+    snprintf(url, sizeof(url), "http://127.0.0.1:1%s", path);
+    t = transport_http_new(url);
+    CHECK(t != NULL, "a 255-byte path accepted");
+    if (t) transport_destroy(t);
+    path[255] = 'a';
+    path[256] = '\0';
+    snprintf(url, sizeof(url), "http://127.0.0.1:1%s", path);
+    t = transport_http_new(url);
+    CHECK(t == NULL, "a 256-byte path rejected");
 }
 
 /* Peer that accepts one connection, optionally writes a 200 with a
@@ -1887,13 +1916,17 @@ static void test_headers_from_file_refusals(void) {
 }
 
 /* A 401 or 403 is a refusal, not a lost session: it must not trigger
- * the stale-session reinit (ESTALE), and the status and reason reach
- * the agent through transport_http_last_error. */
+ * the stale-session reinit (ESTALE), and the status reaches the agent
+ * through transport_http_last_error with a phrase of the transport's
+ * own, not the upstream's. */
 static void test_auth_refusal_is_not_stale(void) {
     int port = -1;
     for (int variant = 0; variant < 2; variant++) {
         static const int status[] = { 401, 403 };
-        static const char *const reason[] = { "Unauthorized", "Forbidden" };
+        /* What the upstream writes after the code, and what the
+         * transport must say instead: its own phrase for the code. */
+        static const char *const reason[] = { "nope", "go away" };
+        static const char *const phrase[] = { "Unauthorized", "Forbidden" };
         int pipefd[2];
         if (pipe(pipefd) != 0) { CHECK(0, "pipe"); return; }
         pid_t pid = fork();
@@ -1961,16 +1994,284 @@ static void test_auth_refusal_is_not_stale(void) {
         int rc = send_init(t);
         int err = errno;
         char want[32];
-        snprintf(want, sizeof(want), "HTTP %d %s", status[variant], reason[variant]);
+        snprintf(want, sizeof(want), "HTTP %d %s", status[variant], phrase[variant]);
         const char *why = transport_http_last_error(t);
         CHECK(rc == -1 && err == EPROTO,
               "a 401/403 with a live session is EPROTO, not ESTALE (no reinit)");
         CHECK(why != NULL && strstr(why, want) != NULL,
-              "the status and reason are surfaced");
+              "the status is surfaced with a locally derived phrase");
+        CHECK(why != NULL && strstr(why, reason[variant]) == NULL,
+              "the upstream's own reason phrase is not repeated");
         transport_destroy(t);
         int st = 0;
         waitpid(pid, &st, 0);
     }
+}
+
+/* ---------- Upstream text never reaches errors or logs ---------- */
+
+/* A peer that answers every request by handing the X-Test header value
+ * it was sent straight back, in the place `shape` names. A careless or
+ * hostile upstream does exactly this ("401 bad token <token>"). */
+enum echo_shape {
+    ECHO_REASON_401,      /* HTTP/1.1 401 bad token <value> */
+    ECHO_REASON_500,      /* HTTP/1.1 500 <value> */
+    ECHO_REASON_400,      /* HTTP/1.1 400 <value> (no session: not stale) */
+    ECHO_CHUNK_SIZE,      /* 200 chunked, <value> where the size goes */
+    ECHO_STATUS_LINE,     /* <value> where the status code goes */
+    ECHO_SHAPES,
+};
+
+static int start_echo_peer(enum echo_shape shape, pid_t *child) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) _exit(11);
+        if (listen(srv, 1) != 0) _exit(12);
+        socklen_t alen = sizeof(addr);
+        getsockname(srv, (struct sockaddr *)&addr, &alen);
+        uint32_t port_be = (uint32_t)addr.sin_port;
+        (void)write(pipefd[1], &port_be, sizeof(port_be));
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) _exit(15);
+        char buf[8192];
+        size_t hdr_end = 0;
+        if (read_req_headers(c, buf, sizeof(buf), &hdr_end) != 0) _exit(16);
+        char value[256] = "";
+        const char *h = strstr(buf, "X-Test: ");
+        if (h != NULL) {
+            h += strlen("X-Test: ");
+            size_t n = strcspn(h, "\r\n");
+            if (n >= sizeof(value)) n = sizeof(value) - 1;
+            memcpy(value, h, n);
+            value[n] = '\0';
+        }
+        char resp[1024];
+        int rn = 0;
+        switch (shape) {
+        case ECHO_REASON_401:
+            rn = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 401 bad token %s\r\nWWW-Authenticate: Bearer realm=\"%s\"\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                value, value, strlen(value), value);
+            break;
+        case ECHO_REASON_500:
+            rn = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 500 %s\r\nX-Debug: %s\r\nContent-Length: 0\r\n"
+                "Connection: close\r\n\r\n", value, value);
+            break;
+        case ECHO_REASON_400:
+            rn = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 400 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                value);
+            break;
+        case ECHO_CHUNK_SIZE:
+            rn = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n%s\r\n",
+                value);
+            break;
+        case ECHO_STATUS_LINE:
+            rn = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                value);
+            break;
+        case ECHO_SHAPES:
+            break;
+        }
+        (void)write(c, resp, (size_t)rn);
+        close(c);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    uint32_t port_be = 0;
+    if (read(pipefd[0], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+        close(pipefd[0]);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    close(pipefd[0]);
+    *child = pid;
+    return (int)ntohs((uint16_t)port_be);
+}
+
+/* Whatever the upstream writes in a failed response, the credential it
+ * was sent must not come back out of the transport: not in the reason
+ * handed to the agent, and not in the log, at any level. The request
+ * still fails, with a reason of the transport's own. */
+static void test_upstream_echo_of_credential_is_not_surfaced(void) {
+    /* Starts with a letter that is not a hex digit, so it cannot pass
+     * for a chunk size. */
+    const char secret[] = "zq-FAKE-ECHO-SECRET-0123456789-not-real";
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/tmp/mcpb-echo-%ld", (long)getpid());
+    if (mkdir(dir, 0700) != 0) { CHECK(0, "mkdir echo dir"); return; }
+    char cred[128];
+    snprintf(cred, sizeof(cred), "%s/cred", dir);
+    write_cred(cred, secret, strlen(secret));
+
+    char log_path[] = "/tmp/mcpb-echolog-XXXXXX";
+    int log_fd = mkstemp(log_path);
+    CHECK(log_fd >= 0, "log temp file");
+    if (log_fd < 0) return;
+
+    char reasons[ECHO_SHAPES][512];
+    int  rcs[ECHO_SHAPES];
+    fflush(stderr);
+    int saved_err = dup(STDERR_FILENO);
+    dup2(log_fd, STDERR_FILENO);
+    log_set_level(LOG_DEBUG);
+    for (int shape = 0; shape < ECHO_SHAPES; shape++) {
+        reasons[shape][0] = '\0';
+        rcs[shape] = 0;
+        pid_t peer = -1;
+        int port = start_echo_peer((enum echo_shape)shape, &peer);
+        if (port < 0) { rcs[shape] = -99; continue; }
+        char url[64];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+        struct transport *t = transport_http_new(url);
+        transport_http_set_call_timeout(t, 2000);
+        struct transport_http_header hdr = { .name = "X-Test", .value = NULL, .file = cred };
+        transport_http_set_headers(t, &hdr, 1);
+        transport_start(t);
+        rcs[shape] = send_init(t);
+        const char *why = transport_http_last_error(t);
+        snprintf(reasons[shape], sizeof(reasons[shape]), "%s", why != NULL ? why : "");
+        transport_destroy(t);
+        waitpid(peer, NULL, 0);
+    }
+    fflush(stderr);
+    log_set_level(LOG_INFO);
+    dup2(saved_err, STDERR_FILENO);
+    close(saved_err);
+
+    for (int shape = 0; shape < ECHO_SHAPES; shape++) {
+        CHECK(rcs[shape] == -1, "an echoing failure response fails the request");
+        CHECK(strstr(reasons[shape], secret) == NULL,
+              "the reason for the agent does not carry the echoed credential");
+        CHECK(strstr(reasons[shape], "FAKE-ECHO") == NULL,
+              "nor any part of it");
+    }
+    CHECK(strstr(reasons[ECHO_REASON_401], "HTTP 401 Unauthorized") != NULL,
+          "a 401 is reported with the transport's own phrase");
+    CHECK(strstr(reasons[ECHO_REASON_500], "HTTP 500 Internal Server Error") != NULL,
+          "a 500 is reported with the transport's own phrase");
+    CHECK(strstr(reasons[ECHO_REASON_400], "HTTP 400 Bad Request") != NULL,
+          "a 400 is reported with the transport's own phrase");
+
+    enum { k_log_cap = 64 * 1024 };
+    char *text = calloc(1, k_log_cap);
+    ssize_t got = (text != NULL) ? pread(log_fd, text, k_log_cap - 1, 0) : -1;
+    close(log_fd);
+    unlink(log_path);
+    CHECK(got > 0, "the debug log was captured");
+    if (got > 0) {
+        text[got] = '\0';
+        CHECK(strstr(text, "non-2xx status 401") != NULL,
+              "the failures were logged");
+        CHECK(strstr(text, "malformed chunk size") != NULL,
+              "the malformed chunk size was logged");
+        CHECK(strstr(text, "FAKE-ECHO") == NULL,
+              "the log does not carry the echoed credential");
+    }
+    free(text);
+    unlink(cred);
+    rmdir(dir);
+}
+
+/* ---------- Bracketed IPv6 loopback, end to end ---------- */
+
+/* `http://[::1]:PORT/mcp` passes both config validators, so the
+ * transport has to be able to use it: connect over IPv6 and send a
+ * bracketed Host header. Skipped (with a note) on a machine with no
+ * IPv6 loopback. */
+static void test_ipv6_loopback_round_trip(void) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) { CHECK(0, "pipe"); return; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        uint32_t port_be = 0;
+        int srv = socket(AF_INET6, SOCK_STREAM, 0);
+        struct sockaddr_in6 addr = {0};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_loopback;
+        if (srv < 0 || bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0
+            || listen(srv, 1) != 0) {
+            (void)write(pipefd[1], &port_be, sizeof(port_be)); /* 0: no IPv6 */
+            _exit(0);
+        }
+        socklen_t alen = sizeof(addr);
+        getsockname(srv, (struct sockaddr *)&addr, &alen);
+        port_be = (uint32_t)addr.sin6_port;
+        (void)write(pipefd[1], &port_be, sizeof(port_be));
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) _exit(15);
+        char buf[8192];
+        size_t hdr_end = 0;
+        if (read_req_headers(c, buf, sizeof(buf), &hdr_end) != 0) _exit(16);
+        char want_host[64];
+        snprintf(want_host, sizeof(want_host), "Host: [::1]:%d\r\n",
+                 (int)ntohs(addr.sin6_port));
+        const char *json = strstr(buf, want_host) != NULL
+            ? "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"host\":\"bracketed\"}}"
+            : "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"host\":\"wrong\"}}";
+        char resp[512];
+        int rn = snprintf(resp, sizeof(resp),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+            strlen(json), json);
+        (void)write(c, resp, (size_t)rn);
+        close(c);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    uint32_t port_be = 0;
+    ssize_t got = read(pipefd[0], &port_be, sizeof(port_be));
+    close(pipefd[0]);
+    if (got != (ssize_t)sizeof(port_be)) {
+        CHECK(0, "ipv6 peer port");
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return;
+    }
+    if (port_be == 0) {
+        fprintf(stderr, "transport_http_test: no IPv6 loopback here; "
+                        "skipping the [::1] round trip\n");
+        waitpid(pid, NULL, 0);
+        return;
+    }
+    char url[64];
+    snprintf(url, sizeof(url), "http://[::1]:%d/mcp", (int)ntohs((uint16_t)port_be));
+    struct transport *t = transport_http_new(url);
+    CHECK(t != NULL, "ipv6: transport created");
+    if (t == NULL) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); return; }
+    transport_http_set_call_timeout(t, 2000);
+    transport_start(t);
+    CHECK(send_init(t) == 0, "ipv6: the request reaches a peer bound to ::1");
+    struct one_msg msg = {0};
+    transport_pump(t, capture_one, &msg);
+    msg.buf[msg.len < sizeof(msg.buf) ? msg.len : sizeof(msg.buf) - 1] = '\0';
+    CHECK(strstr(msg.buf, "bracketed") != NULL,
+          "ipv6: the Host header is [::1]:port");
+    transport_destroy(t);
+    waitpid(pid, NULL, 0);
 }
 
 static void test_connection_refused(void) {
@@ -2013,6 +2314,8 @@ int main(void) {
     test_headers_from_file();
     test_headers_from_file_refusals();
     test_auth_refusal_is_not_stale();
+    test_upstream_echo_of_credential_is_not_surfaced();
+    test_ipv6_loopback_round_trip();
     test_connection_refused();
     test_round_trip();
     test_payload_sizes();

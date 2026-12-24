@@ -48,6 +48,10 @@ struct fake_sink_state {
      * a still-usable transport (HTTP 5xx / truncated body). Used to
      * exercise the survive-and-surface-error path (🎯T17). */
     int            upstream_error_returns_remaining;
+
+    /* When non-zero, the next N calls to fake_send_child return
+     * DISPATCH_SEND_TIMEOUT. */
+    int            timeout_returns_remaining;
 };
 
 static void fake_send_upstream(void *ctx, const void *bytes, size_t n) {
@@ -68,6 +72,10 @@ static int fake_send_child(void *ctx, const void *bytes, size_t n) {
     if (s->upstream_error_returns_remaining > 0) {
         s->upstream_error_returns_remaining--;
         return DISPATCH_SEND_UPSTREAM_ERROR;
+    }
+    if (s->timeout_returns_remaining > 0) {
+        s->timeout_returns_remaining--;
+        return DISPATCH_SEND_TIMEOUT;
     }
     if (s->child_len + n > FAKE_BUF_CAP) {
         return DISPATCH_SEND_OK;
@@ -966,6 +974,228 @@ static void test_settle_noop_when_idle(void) {
     dispatch_free(d);
 }
 
+/* ---------- Exactly one answer per request id ---------- */
+
+/* Count the newline-terminated lines in the upstream buffer that
+ * carry `needle` (an `"id":N` fragment). */
+static int count_up_lines(const struct fake_sink_state *s, const char *needle) {
+    int n = 0;
+    size_t start = 0;
+    size_t nlen = strlen(needle);
+    for (size_t i = 0; i < s->up_len; i++) {
+        if (s->up_buf[i] != '\n') {
+            continue;
+        }
+        for (size_t j = start; j + nlen <= i; j++) {
+            if (memcmp(s->up_buf + j, needle, nlen) == 0) {
+                n++;
+                break;
+            }
+        }
+        start = i + 1;
+    }
+    return n;
+}
+
+static struct dispatch_sink sink_for(struct fake_sink_state *state) {
+    struct dispatch_sink sink = {
+        .send_upstream = fake_send_upstream,
+        .send_child    = fake_send_child,
+        .emit_event    = fake_emit_event,
+        .ctx           = state,
+    };
+    return sink;
+}
+
+/* Every way a send can fail answers the request once and takes it off
+ * the in-flight list, so the settle at the next backend swap has
+ * nothing left to answer. The refused (upstream error) case used to
+ * decrement the count and leave the id listed: the agent then got a
+ * second, contradictory answer for it at the next reload. */
+static void test_failed_send_is_answered_exactly_once(void) {
+    enum { STALE, UPSTREAM_ERROR, TIMEOUT, NKINDS };
+    static const char *const label[NKINDS] = {
+        "stale", "upstream error", "timeout" };
+    static const char *const code[NKINDS] = {
+        "-32002", "-32003", "-32001" };
+    for (int kind = 0; kind < NKINDS; kind++) {
+        struct fsm f;
+        fsm_to_running(&f);
+        struct fake_sink_state st = {0};
+        struct dispatch_sink sink = sink_for(&st);
+        struct dispatch *d = dispatch_new(&f, &sink);
+
+        /* A healthy call stays outstanding throughout, so the settle
+         * has real work and the failed id would stand out beside it. */
+        struct mcp_msg ok = parse_or_die(
+            "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"slow\"}}");
+        dispatch_on_upstream(d, &ok);
+        mcp_msg_free(&ok);
+
+        if (kind == STALE)          st.stale_returns_remaining = 1;
+        if (kind == UPSTREAM_ERROR) st.upstream_error_returns_remaining = 1;
+        if (kind == TIMEOUT)        st.timeout_returns_remaining = 1;
+        struct mcp_msg bad = parse_or_die(
+            "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"refused\"}}");
+        dispatch_on_upstream(d, &bad);
+        mcp_msg_free(&bad);
+
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: the failed call is answered once", label[kind]);
+        CHECK(count_up_lines(&st, "\"id\":41") == 1, msg);
+        st.up_buf[st.up_len < FAKE_BUF_CAP ? st.up_len : FAKE_BUF_CAP - 1] = '\0';
+        snprintf(msg, sizeof(msg), "%s: with its own error code", label[kind]);
+        CHECK(strstr(st.up_buf, code[kind]) != NULL, msg);
+        snprintf(msg, sizeof(msg), "%s: only the healthy call is still in flight", label[kind]);
+        CHECK(dispatch_in_flight(d) == 1, msg);
+
+        /* The backend is swapped (a reload). */
+        dispatch_settle_in_flight(d, NULL);
+        snprintf(msg, sizeof(msg), "%s: the settle does not answer the failed call again", label[kind]);
+        CHECK(count_up_lines(&st, "\"id\":41") == 1, msg);
+        snprintf(msg, sizeof(msg), "%s: the settle answers the healthy call once", label[kind]);
+        CHECK(count_up_lines(&st, "\"id\":40") == 1, msg);
+        CHECK(dispatch_in_flight(d) == 0, "nothing in flight after the settle");
+
+        /* A second settle (another reload) is silent. */
+        size_t before = st.up_len;
+        dispatch_settle_in_flight(d, NULL);
+        CHECK(st.up_len == before, "a second settle answers nothing");
+        dispatch_free(d);
+    }
+}
+
+/* A request queued during a reload is tracked like any other when the
+ * queue drains: if its send is refused it is answered (the drain used
+ * to ignore the send result, so the agent waited forever), and if it is
+ * sent it is in flight and settled if the backend goes away. */
+static void test_drained_request_is_tracked_and_answered(void) {
+    struct fsm f;
+    fsm_init(&f); /* STARTING: requests queue */
+    struct fake_sink_state st = {0};
+    struct dispatch_sink sink = sink_for(&st);
+    struct dispatch *d = dispatch_new(&f, &sink);
+
+    struct mcp_msg a = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/list\"}");
+    struct mcp_msg b = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"x\"}}");
+    dispatch_on_upstream(d, &a);
+    dispatch_on_upstream(d, &b);
+    mcp_msg_free(&a);
+    mcp_msg_free(&b);
+    CHECK(dispatch_in_flight(d) == 0, "queued requests are not in flight yet");
+    CHECK(st.child_len == 0, "nothing sent while starting");
+
+    /* The backend comes up; the first drained send is refused. */
+    st.upstream_error_returns_remaining = 1;
+    fsm_step(&f, FSM_EV_INITIALIZE_OK);
+    dispatch_on_state_change(d, FSM_RUNNING);
+
+    CHECK(count_up_lines(&st, "\"id\":51") == 1,
+          "a queued request whose send is refused is answered");
+    CHECK(count_up_lines(&st, "\"id\":52") == 0,
+          "the queued request that was sent awaits its real answer");
+    CHECK(dispatch_in_flight(d) == 1, "the sent request is in flight");
+
+    dispatch_settle_in_flight(d, NULL);
+    CHECK(count_up_lines(&st, "\"id\":51") == 1, "still one answer for the refused request");
+    CHECK(count_up_lines(&st, "\"id\":52") == 1, "the abandoned request is settled once");
+    dispatch_free(d);
+}
+
+/* A drained request that finds the session stale goes back on the
+ * queue for the next reload, in order, and is not re-sent in a loop. */
+static void test_drain_stale_requeues_in_order(void) {
+    struct fsm f;
+    fsm_init(&f);
+    struct fake_sink_state st = {0};
+    struct dispatch_sink sink = sink_for(&st);
+    struct dispatch *d = dispatch_new(&f, &sink);
+
+    struct mcp_msg a = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/list\"}");
+    struct mcp_msg b = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"prompts/list\"}");
+    dispatch_on_upstream(d, &a);
+    dispatch_on_upstream(d, &b);
+    mcp_msg_free(&a);
+    mcp_msg_free(&b);
+
+    st.stale_returns_remaining = 1;
+    fsm_step(&f, FSM_EV_INITIALIZE_OK);
+    dispatch_on_state_change(d, FSM_RUNNING);
+    /* The fake sink records the reload request but does not step the
+     * FSM, so the second message is sent normally. */
+    CHECK(st.event_count == 1 && st.events[0] == FSM_EV_RELOAD_REQUESTED,
+          "the stale drain asks for a reload");
+    CHECK(st.up_len == 0, "a replay-safe request is not answered with an error");
+    CHECK(dispatch_in_flight(d) == 1, "only the request that was sent is in flight");
+    st.child_buf[st.child_len] = '\0';
+    CHECK(strstr(st.child_buf, "\"id\":62") != NULL && strstr(st.child_buf, "\"id\":61") == NULL,
+          "the stale request was not sent; the next one was");
+
+    /* Next RUNNING: the requeued request goes out. */
+    dispatch_on_state_change(d, FSM_RUNNING);
+    st.child_buf[st.child_len] = '\0';
+    CHECK(strstr(st.child_buf, "\"id\":61") != NULL, "the requeued request is sent on the next drain");
+    CHECK(dispatch_in_flight(d) == 2, "both are now in flight");
+    dispatch_free(d);
+}
+
+/* A response that matches no outstanding request must not shrink the
+ * count: the old floor-at-zero decrement let a stray response announce
+ * IN_FLIGHT_ZERO while a real call was still outstanding. */
+static void test_unmatched_response_does_not_change_in_flight(void) {
+    struct fsm f;
+    fsm_to_running(&f);
+    struct fake_sink_state st = {0};
+    struct dispatch_sink sink = sink_for(&st);
+    struct dispatch *d = dispatch_new(&f, &sink);
+
+    /* Mark initialized so the stray response is not taken for the
+     * initialize response. */
+    struct mcp_msg init = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    dispatch_on_upstream(d, &init);
+    mcp_msg_free(&init);
+    struct mcp_msg init_resp = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    dispatch_on_child(d, &init_resp);
+    mcp_msg_free(&init_resp);
+    CHECK(dispatch_in_flight(d) == 0, "initialize answered");
+
+    struct mcp_msg req = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"x\"}}");
+    dispatch_on_upstream(d, &req);
+    mcp_msg_free(&req);
+
+    fsm_step(&f, FSM_EV_RELOAD_REQUESTED);
+    dispatch_on_state_change(d, FSM_DRAINING);
+    int events_before = st.event_count;
+
+    struct mcp_msg stray = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{}}");
+    dispatch_on_child(d, &stray);
+    mcp_msg_free(&stray);
+    CHECK(dispatch_in_flight(d) == 1, "a stray response leaves the count alone");
+    CHECK(st.event_count == events_before, "and does not announce IN_FLIGHT_ZERO");
+
+    struct mcp_msg resp = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":71,\"result\":{}}");
+    dispatch_on_child(d, &resp);
+    mcp_msg_free(&resp);
+    CHECK(dispatch_in_flight(d) == 0, "the real response clears it");
+    CHECK(st.event_count == events_before + 1 &&
+          st.events[st.event_count - 1] == FSM_EV_IN_FLIGHT_ZERO,
+          "and announces IN_FLIGHT_ZERO");
+    dispatch_free(d);
+}
+
 int main(void) {
     test_round_trip_running();
     test_queue_while_starting_drain_on_running();
@@ -985,6 +1215,10 @@ int main(void) {
     test_settle_answers_abandoned_requests();
     test_settle_noop_when_idle();
     test_initialize_id_is_not_settled_again();
+    test_failed_send_is_answered_exactly_once();
+    test_drained_request_is_tracked_and_answered();
+    test_drain_stale_requeues_in_order();
+    test_unmatched_response_does_not_change_in_flight();
 
     if (fail_count > 0) {
         fprintf(stderr, "%d dispatch_test assertion(s) failed\n", fail_count);

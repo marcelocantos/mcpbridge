@@ -3,6 +3,8 @@
 
 #include "config.h"
 
+#include "strict_json.h"
+#include "url.h"
 #include "util.h"
 
 #include <cJSON.h>
@@ -47,22 +49,21 @@ static char *slurp(const char *path, size_t *len_out) {
         close(fd);
         return NULL;
     }
+    /* Read at most one byte past the cap: that byte is how a file of
+     * exactly CONFIG_FILE_MAX bytes (accepted) is told from a longer
+     * one (refused). The daemon's readRegularFile draws the same line. */
     size_t cap = 4096;
     size_t len = 0;
-    char *buf = xmalloc(cap);
+    char *buf = xmalloc(cap + 1);
     for (;;) {
-        if (len + 1 >= cap) {
-            if (cap >= CONFIG_FILE_MAX) {
-                fprintf(stderr, "mcpbridge: %s: larger than %d bytes\n",
-                        path, CONFIG_FILE_MAX);
-                free(buf);
-                close(fd);
-                return NULL;
-            }
+        if (len == cap) {
             cap *= 2;
-            buf = xrealloc(buf, cap);
+            if (cap > CONFIG_FILE_MAX + 1) {
+                cap = CONFIG_FILE_MAX + 1;
+            }
+            buf = xrealloc(buf, cap + 1);
         }
-        ssize_t r = read(fd, buf + len, cap - len - 1);
+        ssize_t r = read(fd, buf + len, cap - len);
         if (r < 0 && errno == EINTR) {
             continue;
         }
@@ -76,6 +77,13 @@ static char *slurp(const char *path, size_t *len_out) {
             break;
         }
         len += (size_t)r;
+        if (len > CONFIG_FILE_MAX) {
+            fprintf(stderr, "mcpbridge: %s: larger than %d bytes\n",
+                    path, CONFIG_FILE_MAX);
+            free(buf);
+            close(fd);
+            return NULL;
+        }
     }
     close(fd);
     buf[len] = '\0';
@@ -85,39 +93,8 @@ static char *slurp(const char *path, size_t *len_out) {
 
 /* ---------- Document-level shape checks ---------- */
 
-/* Reject a document with a \u0000 escape or a raw control byte
- * (below 0x20) inside a string. cJSON stores strings NUL-terminated,
- * so the first would be silently truncated where Go's decoder keeps
- * the byte, and cJSON accepts the second where Go's rejects it;
- * neither validator accepts either. Returns 1 if the text has none.
- * Mirrors stringBytesOK in daemon/internal/config/config.go. */
-static int string_bytes_ok(const char *s) {
-    int in_string = 0;
-    for (; *s != '\0'; s++) {
-        if (!in_string) {
-            if (*s == '"') {
-                in_string = 1;
-            }
-            continue;
-        }
-        if ((unsigned char)*s < 0x20) {
-            return 0;
-        }
-        if (*s == '"') {
-            in_string = 0;
-        } else if (*s == '\\') {
-            if (s[1] == 'u' && s[2] == '0' && s[3] == '0' &&
-                s[4] == '0' && s[5] == '0') {
-                return 0;
-            }
-            if (s[1] == '\0') {
-                return 1;
-            }
-            s++;
-        }
-    }
-    return 1;
-}
+/* The byte-level rules live in strict_json.c; what is left here needs
+ * the parsed tree. */
 
 static int cmp_keys(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
@@ -155,6 +132,112 @@ static int no_duplicate_keys(const cJSON *node, const char **dup) {
     }
     free(keys);
     return clean;
+}
+
+/* ---------- Field table ---------- */
+
+/* Every field the schema defines, with its JSON type. Mirrors
+ * knownFields in daemon/internal/config/config.go. Two rules follow
+ * from the table and hold for every field, on both sides:
+ *
+ *   - a field that is present and not null must have exactly this
+ *     type, whether or not the chosen backend uses it;
+ *   - a key that differs from a field name only in letter case is
+ *     refused. Keys are matched exactly, so "URL" would otherwise be
+ *     an unknown key, silently ignored.
+ *
+ * Any other unknown key is ignored. */
+enum field_type {
+    FIELD_INT,
+    FIELD_STRING,
+    FIELD_STRING_ARRAY,
+    FIELD_STRING_MAP,
+};
+
+static const struct {
+    const char     *key;
+    enum field_type type;
+    const char     *type_name;
+} known_fields[] = {
+    { "schema",               FIELD_INT,          "an integer" },
+    { "name",                 FIELD_STRING,       "a string" },
+    { "command",              FIELD_STRING,       "a string" },
+    { "args",                 FIELD_STRING_ARRAY, "an array of strings" },
+    { "url",                  FIELD_STRING,       "a string" },
+    { "tool_call_timeout_ms", FIELD_INT,          "an integer" },
+    { "headers",              FIELD_STRING_MAP,   "an object of header name to string" },
+    { "headers_from_file",    FIELD_STRING_MAP,   "an object of header name to string" },
+};
+
+/* ASCII-only case-insensitive equality; never locale-dependent. */
+static int ascii_ci_eq(const char *a, const char *b) {
+    for (; *a != '\0' && *b != '\0'; a++, b++) {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) {
+            return 0;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int all_children_are_strings(const cJSON *node) {
+    for (const cJSON *child = node->child; child != NULL; child = child->next) {
+        if (!cJSON_IsString(child)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int field_type_ok(const cJSON *v, enum field_type type) {
+    switch (type) {
+    case FIELD_INT:
+        /* strict_json_check has already refused every number that is
+         * not a plain integer. */
+        return cJSON_IsNumber(v);
+    case FIELD_STRING:
+        return cJSON_IsString(v);
+    case FIELD_STRING_ARRAY:
+        return cJSON_IsArray(v) && all_children_are_strings(v);
+    case FIELD_STRING_MAP:
+        return cJSON_IsObject(v) && all_children_are_strings(v);
+    }
+    return 0;
+}
+
+/* Apply the two table rules to the top-level object. Returns 1 if it
+ * passes, 0 after writing a message to stderr. */
+static int fields_ok(const cJSON *root, const char *path) {
+    for (const cJSON *child = root->child; child != NULL; child = child->next) {
+        const char *key = child->string != NULL ? child->string : "";
+        for (size_t i = 0; i < array_len(known_fields); i++) {
+            if (strcmp(key, known_fields[i].key) == 0) {
+                if (!cJSON_IsNull(child) &&
+                    !field_type_ok(child, known_fields[i].type)) {
+                    fprintf(stderr, "mcpbridge: %s: \"%s\" must be %s\n",
+                            path, known_fields[i].key, known_fields[i].type_name);
+                    return 0;
+                }
+            } else if (ascii_ci_eq(key, known_fields[i].key)) {
+                fprintf(stderr,
+                        "mcpbridge: %s: a key differs from \"%s\" only in letter case; "
+                        "keys are case-sensitive\n",
+                        path, known_fields[i].key);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* A field's value, or NULL when it is absent or null. Call only after
+ * fields_ok: the value then has the table's type. */
+static cJSON *field(const cJSON *root, const char *key) {
+    cJSON *v = cJSON_GetObjectItemCaseSensitive(root, key);
+    return (v == NULL || cJSON_IsNull(v)) ? NULL : v;
 }
 
 /* ---------- Tilde expansion ---------- */
@@ -203,119 +286,6 @@ char *expand_tilde(const char *p) {
     char *out = xmalloc(out_len);
     snprintf(out, out_len, "%s%s", home, tail);
     return out;
-}
-
-/* ---------- URL validation ---------- */
-
-/* Bytes a URL may never contain: everything up to and including space,
- * and DEL. */
-#define URL_BYTE_MAX_BANNED 0x20
-#define URL_BYTE_DEL        0x7f
-
-/* A TCP port is at most five digits. */
-#define URL_PORT_MAX_DIGITS 5
-#define URL_PORT_MAX        65535
-
-/* Reject any url that isn't plain http:// to a loopback host. Returns
- * 1 if valid, 0 otherwise. On failure, writes a clear error to
- * stderr. */
-static int validate_url(const char *url, const char *path) {
-    /* The URL is copied into the HTTP request line. A space, CR, LF,
-     * NUL or other control byte would end or split that line. */
-    for (const unsigned char *p = (const unsigned char *)url; *p != '\0'; p++) {
-        if (*p <= URL_BYTE_MAX_BANNED || *p == URL_BYTE_DEL) {
-            fprintf(stderr,
-                    "mcpbridge: %s: url has a space or control byte at offset %zu\n",
-                    path, (size_t)((const char *)p - url));
-            return 0;
-        }
-    }
-    /* Scheme. */
-    static const char http[] = "http://";
-    if (strncmp(url, http, sizeof(http) - 1) != 0) {
-        fprintf(stderr,
-                "mcpbridge: %s: url scheme must be http (got %s); https and remote hosts are out of scope for v1\n",
-                path, url);
-        return 0;
-    }
-    const char *host_start = url + sizeof(http) - 1;
-    const char *host_end;
-    if (*host_start == '[') {
-        /* RFC 3986 bracketed IPv6 literal: the host is everything
-         * between the brackets, and colons inside it are part of the
-         * address, not a port separator. Without this branch
-         * `http://[::1]/mcp` tokenizes to the host "[" and is
-         * rejected, while the daemon's url.Parse accepts it — the
-         * exact split the shared corpus in
-         * testdata/config-validation now pins down. */
-        host_start++;
-        host_end = host_start;
-        while (*host_end != '\0' && *host_end != ']') {
-            host_end++;
-        }
-        if (*host_end != ']') {
-            fprintf(stderr, "mcpbridge: %s: url has an unterminated '[' in the host\n", path);
-            return 0;
-        }
-        /* Only a port, a path, or end-of-string may follow the ']'. */
-        char after = *(host_end + 1);
-        if (after != '\0' && after != ':' && after != '/') {
-            fprintf(stderr, "mcpbridge: %s: unexpected text after the bracketed host in %s\n",
-                    path, url);
-            return 0;
-        }
-    } else {
-        /* Host runs until ':' (port), '/' (path), or end. */
-        host_end = host_start;
-        while (*host_end != '\0' && *host_end != ':' && *host_end != '/') {
-            host_end++;
-        }
-    }
-    size_t host_len = (size_t)(host_end - host_start);
-    if (host_len == 0) {
-        fprintf(stderr, "mcpbridge: %s: url missing host\n", path);
-        return 0;
-    }
-    int ok = 0;
-    if (host_len == strlen("localhost") &&
-        memcmp(host_start, "localhost", host_len) == 0) {
-        ok = 1;
-    } else if (host_len == strlen("127.0.0.1") &&
-               memcmp(host_start, "127.0.0.1", host_len) == 0) {
-        ok = 1;
-    } else if (host_len == strlen("::1") &&
-               memcmp(host_start, "::1", host_len) == 0) {
-        ok = 1;
-    }
-    if (!ok) {
-        char host[64];
-        size_t copy = host_len < sizeof(host) - 1 ? host_len : sizeof(host) - 1;
-        memcpy(host, host_start, copy);
-        host[copy] = '\0';
-        fprintf(stderr,
-                "mcpbridge: %s: url host must be loopback (localhost / 127.0.0.1 / ::1); got %s\n",
-                path, host);
-        return 0;
-    }
-
-    /* Port, when present: one to five digits, 1..65535. `after` is the
-     * text following the host. */
-    const char *after = (*(url + sizeof(http) - 1) == '[') ? host_end + 1 : host_end;
-    if (*after == ':') {
-        const char *digits = after + 1;
-        size_t nd = 0;
-        long port = 0;
-        while (digits[nd] >= '0' && digits[nd] <= '9' && nd <= URL_PORT_MAX_DIGITS) {
-            port = port * 10 + (digits[nd] - '0');
-            nd++;
-        }
-        if (nd == 0 || nd > URL_PORT_MAX_DIGITS || port < 1 || port > URL_PORT_MAX ||
-            (digits[nd] != '\0' && digits[nd] != '/')) {
-            fprintf(stderr, "mcpbridge: %s: url has an invalid port\n", path);
-            return 0;
-        }
-    }
-    return 1;
 }
 
 /* ---------- Extra request headers ---------- */
@@ -368,14 +338,9 @@ static int header_taken(const struct config *c, const char *name) {
  * the header and the key, never a value. */
 static int load_headers(struct config *c, cJSON *root, const char *key,
                         int from_file, const char *path) {
-    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, key);
-    if (obj == NULL || cJSON_IsNull(obj)) {
+    cJSON *obj = field(root, key);
+    if (obj == NULL) {
         return 1;
-    }
-    if (!cJSON_IsObject(obj)) {
-        fprintf(stderr, "mcpbridge: %s: \"%s\" must be an object of header name to string\n",
-                path, key);
-        return 0;
     }
     cJSON *item;
     cJSON_ArrayForEach(item, obj) {
@@ -395,7 +360,7 @@ static int load_headers(struct config *c, cJSON *root, const char *key,
             fprintf(stderr, "mcpbridge: %s: header %s is configured more than once\n", path, name);
             return 0;
         }
-        if (!cJSON_IsString(item) || item->valuestring[0] == '\0') {
+        if (item->valuestring[0] == '\0') {
             fprintf(stderr, "mcpbridge: %s: \"%s\": header %s must be a non-empty string\n",
                     path, key, name);
             return 0;
@@ -457,6 +422,7 @@ void config_free(struct config *c) {
         free(c->args);
     }
     free(c->url);
+    free(c->url_display);
     for (int i = 0; i < c->headers_count; i++) {
         free(c->headers[i].name);
         free(c->headers[i].value);
@@ -480,37 +446,33 @@ struct config *config_load(const char *path) {
     if (body == NULL) {
         return NULL;
     }
-    /* A raw NUL would end the C string and hide whatever follows it,
-     * where Go's decoder rejects the file. */
-    if (memchr(body, '\0', body_len) != NULL) {
-        fprintf(stderr, "mcpbridge: %s: contains a NUL byte\n", path);
+    /* Refuse anything outside the strict subset before cJSON sees it.
+     * cJSON alone would stop at a NUL, skip any byte below 0x21
+     * between tokens, read `02` and `2.9` as the integer 2, and keep a
+     * lone surrogate or invalid UTF-8 — each a place the daemon's
+     * parser answers differently. */
+    const char *why = strict_json_check(body, body_len);
+    if (why != NULL) {
+        fprintf(stderr, "mcpbridge: %s: %s\n", path, why);
         free(body);
         return NULL;
     }
-    if (!string_bytes_ok(body)) {
-        fprintf(stderr, "mcpbridge: %s: a string holds a NUL escape or a raw control byte\n", path);
-        free(body);
-        return NULL;
-    }
-
-    /* Require the document to be the whole file: cJSON_Parse alone
-     * ignores anything after the first value, which Go rejects. */
     cJSON *root = cJSON_ParseWithOpts(body, NULL, 1);
-    if (root == NULL) {
-        const char *err = cJSON_GetErrorPtr();
-        fprintf(stderr, "mcpbridge: %s: invalid JSON%s%s\n",
-                path,
-                err != NULL ? ": near " : "",
-                err != NULL ? err : "");
-        free(body);
+    free(body);
+    if (root == NULL || !cJSON_IsObject(root)) {
+        fprintf(stderr, "mcpbridge: %s: invalid JSON\n", path);
+        cJSON_Delete(root);
         return NULL;
     }
-    free(body);
 
     const char *dup_key = NULL;
     if (!no_duplicate_keys(root, &dup_key)) {
-        fprintf(stderr, "mcpbridge: %s: key \"%s\" appears more than once in one object\n",
-                path, dup_key);
+        fprintf(stderr, "mcpbridge: %s: a key appears more than once in one object\n",
+                path);
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (!fields_ok(root, path)) {
         cJSON_Delete(root);
         return NULL;
     }
@@ -519,9 +481,11 @@ struct config *config_load(const char *path) {
     c->source_path = xstrdup(path);
     c->tool_call_timeout_ms = CONFIG_DEFAULT_TOOL_CALL_TIMEOUT_MS;
 
-    cJSON *schema = cJSON_GetObjectItemCaseSensitive(root, "schema");
-    if (!cJSON_IsNumber(schema)) {
-        fprintf(stderr, "mcpbridge: %s: missing or non-numeric \"schema\"\n", path);
+    /* fields_ok has checked the type of every field that is present,
+     * so from here a field is either absent (or null) or well typed. */
+    cJSON *schema = field(root, "schema");
+    if (schema == NULL) {
+        fprintf(stderr, "mcpbridge: %s: missing required field \"schema\"\n", path);
         goto fail;
     }
     int schema_n = schema->valueint;
@@ -536,17 +500,16 @@ struct config *config_load(const char *path) {
         goto fail;
     }
 
-    cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "name");
-    if (!cJSON_IsString(name) || name->valuestring[0] == '\0') {
+    cJSON *name = field(root, "name");
+    if (name == NULL || name->valuestring[0] == '\0') {
         fprintf(stderr, "mcpbridge: %s: missing or empty \"name\"\n", path);
         goto fail;
     }
     c->name = xstrdup(name->valuestring);
 
-    cJSON *timeout = cJSON_GetObjectItemCaseSensitive(
-        root, "tool_call_timeout_ms");
-    if (timeout != NULL && !cJSON_IsNull(timeout)) {
-        if (!cJSON_IsNumber(timeout) || timeout->valueint < 0) {
+    cJSON *timeout = field(root, "tool_call_timeout_ms");
+    if (timeout != NULL) {
+        if (timeout->valueint < 0) {
             fprintf(stderr,
                     "mcpbridge: %s: \"tool_call_timeout_ms\" must be a non-negative integer\n",
                     path);
@@ -555,10 +518,10 @@ struct config *config_load(const char *path) {
         c->tool_call_timeout_ms = timeout->valueint;
     }
 
-    cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "command");
-    cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "url");
-    int has_cmd = cJSON_IsString(cmd) && cmd->valuestring[0] != '\0';
-    int has_url = cJSON_IsString(url) && url->valuestring[0] != '\0';
+    cJSON *cmd = field(root, "command");
+    cJSON *url = field(root, "url");
+    int has_cmd = cmd != NULL && cmd->valuestring[0] != '\0';
+    int has_url = url != NULL && url->valuestring[0] != '\0';
 
     if (has_cmd && has_url) {
         fprintf(stderr,
@@ -580,37 +543,31 @@ struct config *config_load(const char *path) {
             goto fail;
         }
 
-        /* Build args[]: args[0] is basename of command, then any
-         * entries from the JSON args array (which must be strings).
-         * Terminated by NULL for execvp convention. */
-        cJSON *args_arr = cJSON_GetObjectItemCaseSensitive(root, "args");
-        int nargs = 0;
-        if (cJSON_IsArray(args_arr)) {
-            nargs = cJSON_GetArraySize(args_arr);
-        } else if (args_arr != NULL && !cJSON_IsNull(args_arr)) {
-            fprintf(stderr, "mcpbridge: %s: \"args\" must be an array of strings\n",
-                    path);
-            goto fail;
-        }
+        /* Build args[]: args[0] is basename of command, then the
+         * entries of the JSON args array. Terminated by NULL for
+         * execvp convention. */
+        cJSON *args_arr = field(root, "args");
+        int nargs = args_arr != NULL ? cJSON_GetArraySize(args_arr) : 0;
         c->args = xcalloc((size_t)nargs + 2, sizeof(char *));
         c->args[0] = basename_dup(c->command);
         for (int i = 0; i < nargs; i++) {
-            cJSON *item = cJSON_GetArrayItem(args_arr, i);
-            if (!cJSON_IsString(item)) {
-                fprintf(stderr, "mcpbridge: %s: \"args\"[%d] is not a string\n",
-                        path, i);
-                goto fail;
-            }
-            c->args[1 + i] = xstrdup(item->valuestring);
+            c->args[1 + i] = xstrdup(cJSON_GetArrayItem(args_arr, i)->valuestring);
         }
         c->args[1 + nargs] = NULL;
         c->args_count = 1 + nargs;
     } else {
         c->backend = CONFIG_BACKEND_HTTP;
-        if (!validate_url(url->valuestring, path)) {
+        /* The same parser the transport uses, so an accepted URL is a
+         * usable one. The message carries the reason only: a refused
+         * URL may hold a credential. */
+        struct mcpb_url parsed;
+        const char *url_why = mcpb_url_parse(url->valuestring, &parsed);
+        if (url_why != NULL) {
+            fprintf(stderr, "mcpbridge: %s: %s\n", path, url_why);
             goto fail;
         }
         c->url = xstrdup(url->valuestring);
+        c->url_display = mcpb_url_display(&parsed);
         if (!load_headers(c, root, "headers", 0, path) ||
             !load_headers(c, root, "headers_from_file", 1, path)) {
             goto fail;
@@ -619,8 +576,7 @@ struct config *config_load(const char *path) {
     if (has_cmd) {
         static const char *const http_only[] = {"headers", "headers_from_file"};
         for (size_t i = 0; i < array_len(http_only); i++) {
-            cJSON *o = cJSON_GetObjectItemCaseSensitive(root, http_only[i]);
-            if (o != NULL && !cJSON_IsNull(o)) {
+            if (field(root, http_only[i]) != NULL) {
                 fprintf(stderr, "mcpbridge: %s: \"%s\" applies only to a \"url\" backend\n",
                         path, http_only[i]);
                 goto fail;

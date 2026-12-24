@@ -139,14 +139,23 @@ Envelope fields:
 | `name` | string | yes | — | **stable** — identifier the wrapper sends to the daemon on registration; the file path is no longer constrained to match. |
 | `command` | string | one of `command`/`url` | — | **stable** — stdio backend; tilde-expanded at parse time. |
 | `args` | array of string | no | `[]` | **stable** — passed verbatim to `execvp`; no shell expansion. |
-| `url` | string | one of `command`/`url` | — | **stable** — plain `http://` loopback URLs only in v1 of the HTTP backend: `localhost`, `127.0.0.1`, or `::1` in either bare or RFC 3986 bracketed form (`http://[::1]:9000/mcp`). `https://` and remote hosts rejected. Both validators agree from v0.10.0; before it, the C wrapper rejected IPv6 forms because its tokenizer split the host at the first `:`. |
-| `tool_call_timeout_ms` | int (≥0) | no | `300000` | **stable** — added in v0.6.0. Wrapper-only: the C parser reads it; the daemon ignores unknown JSON keys. Bounds how long any single tool call may wait for the upstream when the HTTP backend is in retry. `0` disables the bound (retry until the agent or some outer timeout intervenes). Idle wrapper does no upstream I/O regardless of value. |
+| `url` | string | one of `command`/`url` | — | **stable** — plain `http://` loopback URLs only in v1 of the HTTP backend: `localhost`, `127.0.0.1`, or the bracketed IPv6 loopback `[::1]` (`http://[::1]:9000/mcp`). `https://` and remote hosts rejected. Both validators and the wrapper's HTTP transport share one grammar from v0.11.0 (`docs/config-schema.md`); a bare `::1`, `[127.0.0.1]` and `[localhost]` are rejected. |
+| `tool_call_timeout_ms` | int (≥0) | no | `300000` | **stable** — added in v0.6.0. Only the wrapper uses the value; from v0.11.0 the daemon checks its type and sign the same way, so the two validators give one verdict. Bounds how long any single tool call may wait for the upstream when the HTTP backend is in retry. `0` disables the bound (retry until the agent or some outer timeout intervenes). Idle wrapper does no upstream I/O regardless of value. |
 
 Fields `source`, `upgrade`, and `check_interval` were removed in
 v0.8.0 when brew/github polling backends were retired. Both
 parsers ignore unknown JSON fields, so existing files that still
 carry those keys load without error. They are not part of the
 contract.
+
+From v0.11.0 a config file must also sit inside the strict JSON
+subset described in `docs/config-schema.md`, which both parsers
+enforce before reading any field: plain integers only (no `1.5`,
+`2e0` or `02`, in unknown keys too), valid UTF-8, no byte-order
+mark, nesting of at most 64, no repeated key. A key that differs
+from a field name only in letter case is rejected, and a present
+field must have its documented type even when the chosen backend
+does not use it.
 
 Config discovery paths:
 1. `$MCPBRIDGE_CONFIG_DIR` (if set; overrides everything)
@@ -313,16 +322,15 @@ These must be addressed before the v1.0.0 release can ship.
    wrapper supports both stdio and HTTP backends (selected per
    config file under v0.4.0's unified `connect <path>` form). The
    HTTP path accepts only plain `http://` to loopback hosts
-   (`localhost` / `127.0.0.1` / `::1`, including bracketed `::1`).
+   (`localhost` / `127.0.0.1` / bracketed `[::1]`).
    `https://` and remote hosts are rejected at config-load time.
-   Both validators accept bracketed `::1` (the table above).
-   `transport_http_new` still rejects those URLs, because its
-   parser does not treat `[...]` as a host. There is no standing
+   The wrapper's validator and `transport_http_new` parse the URL
+   with one function, so every URL that validates can be dialed,
+   bracketed `[::1]` included. There is no standing
    GET SSE stream — inbound notifications arrive via POST-response
    SSE streams. Widening TLS, remote hosts, and a standing GET SSE
    stream is additive and can land post-1.0 without breaking
-   existing users. Dialing a corpus-valid bracketed loopback URL
-   is a defect, not a deferred widening.
+   existing users.
 
 5. **No GitHub release publishing automation beyond what's
    shipped.** The Homebrew formula is published with tapper

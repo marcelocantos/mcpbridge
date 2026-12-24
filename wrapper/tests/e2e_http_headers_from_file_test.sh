@@ -8,7 +8,10 @@
 # session or echoing the value.
 #
 # The fake server answers 401 to any request that lacks
-# X-Fake-Local-Auth: <secret> (the shape of spyder's local-auth gate).
+# X-Fake-Local-Auth: <secret> (the shape of spyder's local-auth gate),
+# and its 401 repeats the value it was sent in the reason phrase, a
+# header and the body. None of that may reach the agent or the log:
+# the wrapper names the status with its own phrase.
 #
 # Sequence (each step waits for its own response):
 #   1. credential file missing              -> -32003 naming file+header
@@ -159,10 +162,15 @@ init 3
 expect_error 3 "mode 0644"
 chmod 0600 "$CRED"
 
-# 4. Wrong value: the upstream refuses with 401, which the agent sees.
+# 4. Wrong value: the upstream refuses with "401 bad token <value>".
+#    The agent sees the status with the wrapper's own phrase.
 printf '%s\n' "FAKE-WRONG-VALUE-not-real" >"$CRED"
 init 4
 expect_error 4 "HTTP 401 Unauthorized"
+if response 4 | grep -q "bad token"; then
+    echo "http headers_from_file e2e: the upstream's reason phrase reached the agent" >&2
+    dump_and_exit
+fi
 
 # 5. Rotated to the right secret, no restart.
 printf '%s\n' "$SECRET" >"$CRED"

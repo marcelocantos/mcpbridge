@@ -5,6 +5,7 @@
 
 #include "log.h"
 #include "mcp.h"
+#include "url.h"
 #include "util.h"
 
 #include <arpa/inet.h>
@@ -44,122 +45,6 @@
 
 /* Starting capacity for the growable SSE buffers. */
 #define HTTP_BODY_INITIAL_CAP 4096u
-
-/* =============================================================
- * URL parsing
- * ============================================================= */
-
-/* Bytes a URL may never contain: everything up to and including space,
- * and DEL. */
-#define HTTP_URL_BYTE_MAX_BANNED 0x20
-#define HTTP_URL_BYTE_DEL        0x7f
-
-struct http_url {
-    char host[256];   /* e.g. "localhost" */
-    int  port;        /* e.g. 19419 */
-    char path[256];   /* e.g. "/mcp"; never empty (default "/") */
-};
-
-/* Return 1 if `host` is a loopback form we accept. We match by name
- * to keep the surface tiny — no DNS, no getaddrinfo for validation
- * (we use getaddrinfo for the actual connect). */
-static int is_local_host(const char *host) {
-    if (host == NULL) return 0;
-    return strcmp(host, "localhost") == 0
-        || strcmp(host, "127.0.0.1") == 0
-        || strcmp(host, "::1") == 0;
-}
-
-/* Parse `http://host[:port]/path`. Returns 0 on success, -1 on
- * error (errno EINVAL). Defaults: port 80 (if omitted), path "/"
- * (if omitted). */
-static int http_url_parse(const char *url, struct http_url *out) {
-    if (url == NULL || out == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    /* The URL is copied into the request line; a space or control byte
-     * would end or split it. config.c refuses these first, so this
-     * guards callers that reach the transport directly. */
-    for (const unsigned char *b = (const unsigned char *)url; *b != '\0'; b++) {
-        if (*b <= HTTP_URL_BYTE_MAX_BANNED || *b == HTTP_URL_BYTE_DEL) {
-            log_error("http_url: url has a space or control byte");
-            errno = EINVAL;
-            return -1;
-        }
-    }
-
-    const char *p = url;
-    const char prefix[] = "http://";
-    size_t prefix_len = sizeof(prefix) - 1;
-    if (strncmp(p, prefix, prefix_len) != 0) {
-        log_error("http_url: scheme must be http:// (got %s)", url);
-        errno = EINVAL;
-        return -1;
-    }
-    p += prefix_len;
-
-    /* host ends at ':' or '/' or end-of-string */
-    const char *host_start = p;
-    const char *host_end   = p;
-    while (*host_end != '\0' && *host_end != ':' && *host_end != '/') {
-        host_end++;
-    }
-    size_t host_len = (size_t)(host_end - host_start);
-    if (host_len == 0 || host_len >= sizeof(out->host)) {
-        log_error("http_url: missing or oversized host in %s", url);
-        errno = EINVAL;
-        return -1;
-    }
-    memcpy(out->host, host_start, host_len);
-    out->host[host_len] = '\0';
-
-    if (!is_local_host(out->host)) {
-        log_error("http_url: host %s is not a loopback; only "
-                  "localhost / 127.0.0.1 / ::1 are accepted in v1",
-                  out->host);
-        errno = EINVAL;
-        return -1;
-    }
-
-    /* port (optional) */
-    out->port = 80;
-    p = host_end;
-    if (*p == ':') {
-        p++;
-        char *endp = NULL;
-        long port = strtol(p, &endp, 10);
-        if (endp == p || port <= 0 || port > 65535) {
-            log_error("http_url: invalid port in %s", url);
-            errno = EINVAL;
-            return -1;
-        }
-        out->port = (int)port;
-        p = endp;
-    }
-
-    /* path (optional, defaults to "/") */
-    if (*p == '\0') {
-        out->path[0] = '/';
-        out->path[1] = '\0';
-    } else if (*p == '/') {
-        size_t path_len = strlen(p);
-        if (path_len >= sizeof(out->path)) {
-            log_error("http_url: oversized path in %s", url);
-            errno = EINVAL;
-            return -1;
-        }
-        memcpy(out->path, p, path_len + 1);
-    } else {
-        log_error("http_url: unexpected character after host in %s",
-                  url);
-        errno = EINVAL;
-        return -1;
-    }
-
-    return 0;
-}
 
 /* =============================================================
  * TCP connect
@@ -409,8 +294,43 @@ static ssize_t read_some(int fd, void *buf, size_t n, long long deadline_ms) {
 #define HTTP_STATUS_UNAUTHORIZED 401
 #define HTTP_STATUS_FORBIDDEN    403
 
-/* Longest reason phrase kept (with the NUL). */
-#define HTTP_REASON_MAX 64
+/* The phrase shown for a status code. It comes from this table, never
+ * from the response: nothing the upstream writes in a failed response
+ * (reason phrase, headers, body) is copied into a log line or an error
+ * for the agent. An upstream that answers `401 bad token <the header
+ * it was sent>` would otherwise hand the credential to the agent. */
+static const char *status_phrase(int status) {
+    static const struct {
+        int         status;
+        const char *phrase;
+    } known[] = {
+        { 400, "Bad Request" },
+        { HTTP_STATUS_UNAUTHORIZED, "Unauthorized" },
+        { HTTP_STATUS_FORBIDDEN, "Forbidden" },
+        { 404, "Not Found" },
+        { 405, "Method Not Allowed" },
+        { 406, "Not Acceptable" },
+        { 408, "Request Timeout" },
+        { 409, "Conflict" },
+        { 413, "Content Too Large" },
+        { 415, "Unsupported Media Type" },
+        { 429, "Too Many Requests" },
+        { 500, "Internal Server Error" },
+        { 501, "Not Implemented" },
+        { 502, "Bad Gateway" },
+        { 503, "Service Unavailable" },
+        { 504, "Gateway Timeout" },
+    };
+    for (size_t i = 0; i < array_len(known); i++) {
+        if (known[i].status == status) {
+            return known[i].phrase;
+        }
+    }
+    if (status >= 500) return "Server Error";
+    if (status >= 400) return "Client Error";
+    if (status >= 300) return "Redirection";
+    return "Unexpected Status";
+}
 
 struct http_response {
     int    status;            /* e.g. 200 */
@@ -420,8 +340,6 @@ struct http_response {
     char  *session_id;        /* heap copy of MCP-Session-Id; NULL if none */
     int    session_id_bad;    /* 1 if a session id had a byte outside
                                * visible ASCII; nothing is stored */
-    char   reason[HTTP_REASON_MAX]; /* status-line reason phrase, printable
-                                     * ASCII only; "" if none */
 };
 
 /* The MCP transport spec limits a session id to visible ASCII. The
@@ -529,27 +447,14 @@ static int parse_response_headers(char *hdr, size_t hdr_len,
                     errno = EPROTO;
                     return -1;
                 }
-                char *after_status = NULL;
-                out->status = (int)strtol(sp + 1, &after_status, 10);
+                /* The reason phrase after the code is the upstream's
+                 * text and is not kept (see status_phrase). */
+                out->status = (int)strtol(sp + 1, NULL, 10);
                 if (out->status < 100 || out->status > 599) {
                     log_error("http: invalid status %d", out->status);
                     errno = EPROTO;
                     return -1;
                 }
-                /* The reason phrase comes from the upstream, so only
-                 * printable ASCII is kept before it can reach an
-                 * error message. */
-                size_t rn = 0;
-                for (const char *r = after_status; *r != '\0' && rn < sizeof(out->reason) - 1; r++) {
-                    unsigned char ch = (unsigned char)*r;
-                    if (ch >= 0x20 && ch <= 0x7e) {
-                        if (ch == ' ' && rn == 0) {
-                            continue;
-                        }
-                        out->reason[rn++] = (char)ch;
-                    }
-                }
-                out->reason[rn] = '\0';
             } else if (line[0] != '\0') {
                 char *colon = strchr(line, ':');
                 if (colon != NULL) {
@@ -647,7 +552,9 @@ static int chunk_dec_feed(struct chunk_dec *c,
                 char *endp = NULL;
                 long size = strtol(c->line, &endp, 16);
                 if (endp == c->line || size < 0) {
-                    log_error("http: malformed chunk size '%s'", c->line);
+                    /* The line is the upstream's text: not logged. */
+                    log_error("http: malformed chunk size line (%zu bytes)",
+                              strlen(c->line));
                     errno = EPROTO;
                     return -1;
                 }
@@ -919,7 +826,8 @@ struct extra_header {
 };
 
 struct http_self {
-    struct http_url   url;
+    struct mcpb_url   url;
+    char             *url_display;      /* query redacted; for logs */
 
     /* Extra request headers (config "headers" / "headers_from_file"). */
     struct extra_header *extra;
@@ -1346,10 +1254,13 @@ static int http_post_once(struct http_self *h,
     const char *sid = (h->session_id != NULL) ? h->session_id : "";
     size_t header_cap = 256 + sizeof(h->url.host) + sizeof(h->url.path)
                       + strlen(sid) + strlen(extra);
+    /* An IPv6 literal is bracketed in Host, as it was in the URL. */
+    const char *hb_open  = h->url.ipv6 ? "[" : "";
+    const char *hb_close = h->url.ipv6 ? "]" : "";
     char *header = xmalloc(header_cap);
     int n = snprintf(header, header_cap,
         "POST %s HTTP/1.1\r\n"
-        "Host: %s:%d\r\n"
+        "Host: %s%s%s:%d\r\n"
         "Content-Type: application/json\r\n"
         "Accept: application/json, text/event-stream\r\n"
         "MCP-Protocol-Version: %s\r\n"
@@ -1359,7 +1270,7 @@ static int http_post_once(struct http_self *h,
         "Connection: close\r\n"
         "\r\n",
         h->url.path,
-        h->url.host, h->url.port,
+        hb_open, h->url.host, hb_close, h->url.port,
         MCP_PROTOCOL_VERSION,
         sid[0] ? "MCP-Session-Id: " : "",
         sid[0] ? sid : "",
@@ -1428,7 +1339,7 @@ static int http_post_once(struct http_self *h,
         if (stale) {
             log_info("http: status %d from %s with active session "
                      "id; upstream session is stale, signalling "
-                     "reinit", resp.status, h->url.path);
+                     "reinit", resp.status, h->url_display);
             free(h->session_id);
             h->session_id = NULL;
             close(fd);
@@ -1436,10 +1347,10 @@ static int http_post_once(struct http_self *h,
             return -1;
         }
         log_error("http: non-2xx status %d from POST %s",
-                  resp.status, h->url.path);
+                  resp.status, h->url_display);
         snprintf(h->last_error, sizeof(h->last_error),
-                 "upstream answered HTTP %d%s%s%s", resp.status,
-                 resp.reason[0] != '\0' ? " " : "", resp.reason,
+                 "upstream answered HTTP %d %s%s", resp.status,
+                 status_phrase(resp.status),
                  (resp.status == HTTP_STATUS_UNAUTHORIZED
                || resp.status == HTTP_STATUS_FORBIDDEN)
                      ? " (the request was refused; check the credentials "
@@ -1453,7 +1364,7 @@ static int http_post_once(struct http_self *h,
      * response. Nothing is stored, and the id is not logged. */
     if (resp.session_id_bad) {
         log_error("http: MCP-Session-Id from %s has a byte outside "
-                  "visible ASCII; failing the response", h->url.path);
+                  "visible ASCII; failing the response", h->url_display);
         free(resp.session_id);
         close(fd);
         errno = EPROTO;
@@ -1566,8 +1477,7 @@ static int http_start(void *vself) {
     h->started = 1;
     free(h->session_id);
     h->session_id = NULL;
-    log_debug("http_start: target=http://%s:%d%s",
-              h->url.host, h->url.port, h->url.path);
+    log_debug("http_start: target=%s", h->url_display);
     return 0;
 }
 
@@ -1641,6 +1551,7 @@ static void http_destroy(void *vself) {
         free(h->extra[i].file);
     }
     free(h->extra);
+    free(h->url_display);
     free(h);
 }
 
@@ -1663,12 +1574,16 @@ struct transport *transport_http_new(const char *url) {
         return NULL;
     }
     struct http_self *h = xcalloc(1, sizeof(*h));
-    if (http_url_parse(url, &h->url) != 0) {
-        int saved = errno;
+    /* The same parser config.c validates with. The reason is logged
+     * without the URL, which may hold a credential. */
+    const char *why = mcpb_url_parse(url, &h->url);
+    if (why != NULL) {
+        log_error("http_url: %s", why);
         free(h);
-        errno = saved;
+        errno = EINVAL;
         return NULL;
     }
+    h->url_display = mcpb_url_display(&h->url);
     h->wake_fds[0] = -1;
     h->wake_fds[1] = -1;
     /* Default: no per-call timeout. The wrapper sets the configured

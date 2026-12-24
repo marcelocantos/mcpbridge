@@ -71,8 +71,11 @@ void transport_http_set_headers(struct transport *t,
                                 int n);
 
 /* Why the most recent send() failed with a cause worth showing the
- * agent (an unreadable header file), or NULL. Valid until the next
- * send(). Never contains a header value. */
+ * agent (an unreadable header file, a non-2xx status), or NULL. Valid
+ * until the next send(). Every word of it is the transport's own: it
+ * never contains a header value, and never any text the upstream sent
+ * (a reason phrase, a header, a body), which could be that value
+ * echoed back. */
 const char *transport_http_last_error(const struct transport *t);
 
 #endif /* MCPBRIDGE_TRANSPORT_HTTP_H */

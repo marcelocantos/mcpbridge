@@ -44,8 +44,12 @@ struct config {
     char **args;        /* NULL-terminated, args[0]=basename(command) */
     int    args_count;  /* convenience: number of non-NULL entries */
 
-    /* Http backend. Owned by the config. */
+    /* Http backend. Owned by the config. url is what the transport
+     * connects to; url_display is the same URL with any query or
+     * fragment redacted, and is the only form that may be logged or
+     * shown to the agent. */
     char *url;
+    char *url_display;
 
     /* Extra request headers for the http backend, from the
      * "headers" and "headers_from_file" objects. Owned by the config. */

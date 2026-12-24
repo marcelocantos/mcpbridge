@@ -36,11 +36,13 @@ struct dispatch {
     struct fsm          *fsm;
     struct dispatch_sink sink;
 
-    /* Head of the outstanding-request list; in_flight is its length,
-     * kept in step so the hot path stays a plain int compare. */
+    /* The outstanding-request list, and its length. The length is
+     * changed only by inflight_push, inflight_remove and
+     * inflight_clear, so it cannot drift from the list: an id that is
+     * no longer counted is no longer there to be answered again. */
     struct inflight_req *inflight_head;
     struct inflight_req *inflight_tail;
-    int in_flight;
+    int inflight_len;
     int initialized;        /* 1 once we've seen an initialize response */
     int replay_pending;     /* 1 while we're waiting for the response to
                                a replayed initialize request — that
@@ -145,7 +147,7 @@ static void inflight_push(struct dispatch *d, const struct mcp_id *id) {
         d->inflight_tail->next = r;
     }
     d->inflight_tail = r;
-    d->in_flight++;
+    d->inflight_len++;
 }
 
 static void inflight_req_free(struct inflight_req *r) {
@@ -157,10 +159,9 @@ static void inflight_req_free(struct inflight_req *r) {
 }
 
 /* Drop the entry matching id, if present. Returns 1 if one was
- * removed. An unmatched response is not an error — the child may
- * answer something we never counted (notably the replayed
- * initialize) — so the caller keeps its old floor-at-zero behaviour
- * for the count. */
+ * removed. An unmatched response is not an error and changes nothing:
+ * every request forwarded for the agent is on the list, so a response
+ * that matches none of them was not owed to the agent's count. */
 static int inflight_remove(struct dispatch *d, const struct mcp_id *id) {
     struct inflight_req *prev = NULL;
     for (struct inflight_req *r = d->inflight_head; r != NULL; r = r->next) {
@@ -174,9 +175,7 @@ static int inflight_remove(struct dispatch *d, const struct mcp_id *id) {
                 d->inflight_tail = prev;
             }
             inflight_req_free(r);
-            if (d->in_flight > 0) {
-                d->in_flight--;
-            }
+            d->inflight_len--;
             return 1;
         }
         prev = r;
@@ -193,7 +192,14 @@ static void inflight_clear(struct dispatch *d) {
     }
     d->inflight_head = NULL;
     d->inflight_tail = NULL;
-    d->in_flight = 0;
+    d->inflight_len = 0;
+}
+
+/* Requests the backend still owes an answer for: the agent's (the
+ * list) plus the wrapper's own replayed initialize, which has no list
+ * entry because its answer is consumed, never forwarded. */
+static int in_flight_count(const struct dispatch *d) {
+    return d->inflight_len + (d->replay_pending ? 1 : 0);
 }
 
 struct dispatch *dispatch_new(struct fsm *fsm,
@@ -227,7 +233,7 @@ void dispatch_free(struct dispatch *d) {
 }
 
 int dispatch_in_flight(const struct dispatch *d) {
-    return (d == NULL) ? 0 : d->in_flight;
+    return (d == NULL) ? 0 : in_flight_count(d);
 }
 
 int dispatch_initialized(const struct dispatch *d) {
@@ -292,6 +298,24 @@ static char *upstream_error_message(const struct dispatch *d, const char *base) 
     char *msg = xmalloc(n);
     snprintf(msg, n, "%s: %s", base, detail);
     return msg;
+}
+
+/* The one way dispatch answers a request on the backend's behalf.
+ * Sending the answer and taking the id off the in-flight list happen
+ * together here and nowhere else, so an id answered once cannot be
+ * found and answered again by a later settle (a refused request used
+ * to stay listed and got a second answer at the next reload). Takes
+ * ownership of `data`. `id` may point into the list entry: the
+ * response is built before the entry is freed. */
+static void answer_with_error(struct dispatch *d, const struct mcp_id *id,
+                              int code, const char *message, cJSON *data) {
+    size_t elen = 0;
+    char *err = mcp_build_error_response(id, code, message, data, &elen);
+    inflight_remove(d, id);
+    if (err != NULL) {
+        d->sink.send_upstream(d->sink.ctx, err, elen);
+        free(err);
+    }
 }
 
 /* Store a copy of the given bytes in *dst / *dst_len, replacing any
@@ -366,6 +390,114 @@ static int is_handshake_message(const struct mcp_msg *m) {
     return 0;
 }
 
+/* Forward one agent message to the backend, or queue it when the
+ * backend is not ready. Used for a message as it arrives and again for
+ * each queued message when the backend comes back, so a queued request
+ * is tracked, and answered when its send fails, exactly like a fresh
+ * one. (The drain used to ignore the send result: a queued request
+ * whose replay was refused was never answered at all.) */
+static void route_upstream(struct dispatch *d, const struct mcp_msg *m) {
+    if (d->fsm->state != FSM_RUNNING && !is_handshake_message(m)) {
+        /* Queue for the next drain. Responses from the agent (to a
+         * request the child issued, e.g. sampling) are queued too and
+         * flow in order after the drain. */
+        log_debug("dispatch: queuing upstream message (state %s, method=%s)",
+                  fsm_state_name(d->fsm->state),
+                  m->method != NULL ? m->method : "(none)");
+        enqueue(d, m->raw, m->raw_len);
+        return;
+    }
+
+    int is_request = (m->kind == MCP_KIND_REQUEST);
+    if (is_request) {
+        inflight_push(d, &m->id);
+    }
+    int rc = send_raw_with_newline(&d->sink, 1 /* to_child */,
+                                   m->raw, m->raw_len);
+    switch (rc) {
+    case DISPATCH_SEND_OK:
+        return;
+
+    case DISPATCH_SEND_TIMEOUT:
+        /* The upstream stayed unreachable past the per-tool-call
+         * timeout. The agent gets a JSON-RPC error for THIS call and
+         * the wrapper stays alive; the next call resumes normal flow
+         * as soon as the upstream comes back (🎯T7.1). */
+        if (is_request) {
+            answer_with_error(d, &m->id, -32001,
+                              "mcpbridge: upstream unreachable past timeout",
+                              build_backend_data(d));
+        } else {
+            log_warn("dispatch: dropped %s notification (upstream "
+                     "unreachable past timeout)",
+                     m->method != NULL ? m->method : "(unknown)");
+        }
+        return;
+
+    case DISPATCH_SEND_UPSTREAM_ERROR:
+        /* A single upstream request failed but the transport is still
+         * usable (HTTP 401/403/5xx, truncated/reset body, malformed
+         * framing, or a refused connection to a restarting backend).
+         * Answer THIS request and keep the wrapper alive so a later
+         * call reaches the recovered backend (🎯T17). */
+        if (is_request) {
+            char *emsg = upstream_error_message(
+                d, "mcpbridge: upstream request failed");
+            answer_with_error(d, &m->id, -32003, emsg, build_backend_data(d));
+            free(emsg);
+        } else {
+            log_warn("dispatch: dropped %s notification (upstream "
+                     "request failed)",
+                     m->method != NULL ? m->method : "(unknown)");
+        }
+        return;
+
+    case DISPATCH_SEND_STALE: {
+        /* Session was invalidated mid-flight (e.g. the upstream MCP
+         * server restarted and rejected our session id). The request
+         * never reached a state where the upstream could answer it.
+         * Trigger a reload: the reload pathway re-handshakes the
+         * upstream (capturing a fresh session id).
+         *
+         * Idempotent reads (tools/list, resources/read, etc.) are
+         * queued for transparent replay after the new handshake.
+         * Side-effecting requests (tools/call, sampling/createMessage,
+         * anything mcpbridge can't prove read-only) get a structured
+         * recoverable error rather than being silently re-issued:
+         * mcpbridge cannot guarantee across arbitrary backends that
+         * the 4xx means "not processed", and silently retrying writes
+         * violates at-most-once delivery for tool calls. */
+        int replay = !is_request || is_replay_safe_method(m->method);
+        if (replay) {
+            log_info("upstream: cycling — session stale; queuing %s "
+                     "for replay after re-init",
+                     m->method != NULL ? m->method : "(notification)");
+            if (is_request) {
+                /* Off the list while it waits in the queue; the drain
+                 * lists it again when it is re-sent. */
+                inflight_remove(d, &m->id);
+            }
+            enqueue(d, m->raw, m->raw_len);
+        } else {
+            log_info("upstream: cycling — session stale; surfacing "
+                     "recoverable error for %s (not safe to replay)",
+                     m->method);
+            answer_with_error(d, &m->id, -32002,
+                              "mcpbridge: upstream session reset during call; "
+                              "please retry",
+                              NULL);
+        }
+        d->sink.emit_event(d->sink.ctx, FSM_EV_RELOAD_REQUESTED);
+        return;
+    }
+
+    default:
+        /* DISPATCH_SEND_FATAL: the sink has already asked the wrapper
+         * to exit; there is no one left to answer. */
+        return;
+    }
+}
+
 void dispatch_on_upstream(struct dispatch *d, const struct mcp_msg *m) {
     if (d == NULL || m == NULL || m->raw == NULL) {
         return;
@@ -386,129 +518,7 @@ void dispatch_on_upstream(struct dispatch *d, const struct mcp_msg *m) {
                     m->raw, m->raw_len);
     }
 
-    if (d->fsm->state == FSM_RUNNING || is_handshake_message(m)) {
-        /* Forward immediately. Count requests (messages that expect
-         * a response) so we can track in-flight for drain. */
-        if (m->kind == MCP_KIND_REQUEST) {
-            inflight_push(d, &m->id);
-        }
-        int rc = send_raw_with_newline(&d->sink, 1 /* to_child */,
-                                       m->raw, m->raw_len);
-        if (rc == DISPATCH_SEND_TIMEOUT) {
-            /* The upstream stayed unreachable past the per-tool-call
-             * timeout. Synthesise a structured JSON-RPC error to
-             * the agent so it sees a normal failure for THIS call,
-             * and keep the wrapper alive — the next call resumes
-             * normal flow as soon as the upstream comes back
-             * (🎯T7.1). Notifications have no id; we just drop them
-             * and log. */
-            if (m->kind == MCP_KIND_REQUEST) {
-                inflight_remove(d, &m->id);
-                size_t elen = 0;
-                char *err = mcp_build_error_response(
-                    &m->id, -32001,
-                    "mcpbridge: upstream unreachable past timeout",
-                    build_backend_data(d),
-                    &elen);
-                if (err != NULL) {
-                    d->sink.send_upstream(d->sink.ctx, err, elen);
-                    free(err);
-                }
-            } else {
-                log_warn("dispatch: dropped %s notification (upstream "
-                         "unreachable past timeout)",
-                         m->method != NULL ? m->method : "(unknown)");
-            }
-            return;
-        }
-        if (rc == DISPATCH_SEND_UPSTREAM_ERROR) {
-            /* A single upstream request failed but the transport is
-             * still usable (HTTP 5xx, truncated/reset body, malformed
-             * framing, or a refused connection to a restarting
-             * backend). Surface a JSON-RPC error for THIS request and
-             * keep the wrapper alive so a later call reaches the
-             * recovered backend — mirroring the timeout path. Drop
-             * notifications (no id to answer). 🎯T17. */
-            if (m->kind == MCP_KIND_REQUEST) {
-                d->in_flight--;
-                size_t elen = 0;
-                char *emsg = upstream_error_message(
-                    d, "mcpbridge: upstream request failed");
-                char *err = mcp_build_error_response(
-                    &m->id, -32003, emsg,
-                    build_backend_data(d),
-                    &elen);
-                free(emsg);
-                if (err != NULL) {
-                    d->sink.send_upstream(d->sink.ctx, err, elen);
-                    free(err);
-                }
-            } else {
-                log_warn("dispatch: dropped %s notification (upstream "
-                         "request failed)",
-                         m->method != NULL ? m->method : "(unknown)");
-            }
-            return;
-        }
-        if (rc == DISPATCH_SEND_STALE) {
-            /* Session was invalidated mid-flight (e.g. the upstream
-             * MCP server restarted and rejected our session id). The
-             * request never reached a state where the upstream could
-             * answer it. Undo the in-flight count and trigger a
-             * reload — the existing reload pathway re-handshakes the
-             * upstream (capturing a fresh session id).
-             *
-             * Idempotent reads (tools/list, resources/read, etc.) get
-             * queued for transparent replay after the new handshake.
-             * Side-effecting requests (tools/call,
-             * sampling/createMessage, anything mcpbridge can't prove
-             * read-only) surface a structured recoverable error to
-             * the agent rather than being silently re-issued — even
-             * though the upstream's 4xx implies the request was not
-             * processed, mcpbridge cannot guarantee that across
-             * arbitrary backends, and silently retrying writes
-             * violates the agent's expectation of at-most-once
-             * delivery for tool calls. */
-            if (m->kind == MCP_KIND_REQUEST) {
-                inflight_remove(d, &m->id);
-            }
-            int replay = (m->kind == MCP_KIND_NOTIFICATION)
-                      || is_replay_safe_method(m->method);
-            if (replay) {
-                log_info("upstream: cycling — session stale; queuing %s "
-                         "for replay after re-init",
-                         m->method != NULL ? m->method : "(notification)");
-                enqueue(d, m->raw, m->raw_len);
-            } else {
-                log_info("upstream: cycling — session stale; surfacing "
-                         "recoverable error for %s (not safe to replay)",
-                         m->method);
-                size_t elen = 0;
-                char *err = mcp_build_error_response(
-                    &m->id, -32002,
-                    "mcpbridge: upstream session reset during call; "
-                    "please retry",
-                    NULL,
-                    &elen);
-                if (err != NULL) {
-                    d->sink.send_upstream(d->sink.ctx, err, elen);
-                    free(err);
-                }
-            }
-            d->sink.emit_event(d->sink.ctx, FSM_EV_RELOAD_REQUESTED);
-        }
-        return;
-    }
-
-    /* Not RUNNING and not part of the handshake: queue for later
-     * drain. Responses from upstream (rare but possible; e.g. if the
-     * child issued a sampling request that upstream is answering)
-     * are also queued — they will naturally flow after the queue
-     * drains. */
-    log_debug("dispatch: queuing upstream message (state %s, method=%s)",
-              fsm_state_name(d->fsm->state),
-              m->method != NULL ? m->method : "(none)");
-    enqueue(d, m->raw, m->raw_len);
+    route_upstream(d, m);
 }
 
 /* ---------- Child (child -> wrapper -> agent) ---------- */
@@ -552,9 +562,6 @@ void dispatch_on_child(struct dispatch *d, const struct mcp_msg *m) {
      * reload — see STABILITY.md. */
     if (d->replay_pending && m->kind == MCP_KIND_RESPONSE) {
         d->replay_pending = 0;
-        if (d->in_flight > 0) {
-            d->in_flight--;
-        }
         if (!m->is_error) {
             emit_list_changed_upstream(d, "tools");
             emit_list_changed_upstream(d, "prompts");
@@ -581,12 +588,10 @@ void dispatch_on_child(struct dispatch *d, const struct mcp_msg *m) {
          * so the agent sees its answer promptly. */
         send_raw_with_newline(&d->sink, 0 /* to upstream */,
                               m->raw, m->raw_len);
-        /* The id was pushed with the request. A bare decrement
-         * leaves it on the list, and the next settle answers an
-         * initialize the agent already has (🎯T51). */
-        if (!inflight_remove(d, &m->id) && d->in_flight > 0) {
-            d->in_flight--;
-        }
+        /* The id was pushed with the request; left on the list, the
+         * next settle would answer an initialize the agent already
+         * has (🎯T51). */
+        inflight_remove(d, &m->id);
         d->sink.emit_event(d->sink.ctx, ev);
         return;
     }
@@ -595,13 +600,8 @@ void dispatch_on_child(struct dispatch *d, const struct mcp_msg *m) {
     send_raw_with_newline(&d->sink, 0, m->raw, m->raw_len);
 
     if (m->kind == MCP_KIND_RESPONSE) {
-        if (!inflight_remove(d, &m->id) && d->in_flight > 0) {
-            /* A response we never counted (e.g. a request forwarded
-             * from the queue before id tracking existed for it).
-             * Preserve the historical floor-at-zero behaviour. */
-            d->in_flight--;
-        }
-        if (d->in_flight == 0 && d->fsm->state == FSM_DRAINING) {
+        inflight_remove(d, &m->id);
+        if (in_flight_count(d) == 0 && d->fsm->state == FSM_DRAINING) {
             d->sink.emit_event(d->sink.ctx, FSM_EV_IN_FLIGHT_ZERO);
         }
     }
@@ -612,28 +612,23 @@ void dispatch_settle_in_flight(struct dispatch *d, const char *reason) {
         return;
     }
     int n = 0;
-    for (struct inflight_req *r = d->inflight_head; r != NULL; r = r->next) {
+    while (d->inflight_head != NULL) {
+        struct inflight_req *head = d->inflight_head;
         n++;
-        size_t elen = 0;
-        char *err = mcp_build_error_response(
-            &r->id, -32003,
-            reason != NULL ? reason
-                           : "mcpbridge: backend cycled during call; "
-                             "please retry",
-            build_backend_data(d),
-            &elen);
-        if (err != NULL) {
-            d->sink.send_upstream(d->sink.ctx, err, elen);
-            free(err);
+        answer_with_error(d, &head->id, -32003,
+                          reason != NULL ? reason
+                                         : "mcpbridge: backend cycled during "
+                                           "call; please retry",
+                          build_backend_data(d));
+        if (d->inflight_head == head) {
+            /* The id did not compare equal to itself; never loop. */
+            inflight_clear(d);
         }
     }
-    /* Clears the list AND zeroes the count. Zeroing matters even when
-     * the list is empty: the replayed initialize is counted without a
-     * list entry (it is the wrapper's own request, not the agent's),
-     * so a swap landing while one is outstanding would otherwise leave
-     * in_flight stuck at 1 with nothing left to decrement it — the
-     * same wedge by another route. */
-    inflight_clear(d);
+    /* The replayed initialize is the wrapper's own request: nobody is
+     * waiting on it, but it still counts as in flight, so a swap
+     * landing while one is outstanding must clear it or every later
+     * drain waits forever for IN_FLIGHT_ZERO. */
     d->replay_pending = 0;
     if (n > 0) {
         log_info("dispatch: answered %d abandoned request(s) with an "
@@ -644,19 +639,26 @@ void dispatch_settle_in_flight(struct dispatch *d, const char *reason) {
 /* ---------- State changes ---------- */
 
 static void drain_queue(struct dispatch *d) {
-    struct queued_msg *q;
-    while ((q = dequeue(d)) != NULL) {
-        /* These are upstream messages that were queued while not
-         * RUNNING. Forward them now to the child. Count requests. */
-        /* Re-parsing just to get the kind again is wasteful for the
-         * moment — we can remember the kind in the queue entry. For
-         * now, best-effort: treat queued entries as requests for
-         * in-flight purposes. The queue should be small (the common
-         * case is zero or one entries during a quick drain), so
-         * inaccurate counting here is bounded. Correct accounting
-         * comes with the replay work in 🎯T1.6a. */
-        send_raw_with_newline(&d->sink, 1, q->bytes, q->len);
+    /* Detach the queue first. Routing a message can queue it again
+     * (its send found the session stale and asked for another reload);
+     * those must wait for the next RUNNING, not be re-sent by this
+     * loop. Once that happens the state is no longer RUNNING and
+     * route_upstream queues the rest behind it, in order. */
+    struct queued_msg *q = d->queue_head;
+    d->queue_head = NULL;
+    d->queue_tail = NULL;
+    while (q != NULL) {
+        struct queued_msg *next = q->next;
+        struct mcp_msg m = {0};
+        if (mcp_msg_parse(q->bytes, q->len, &m) == MCP_PARSE_OK) {
+            route_upstream(d, &m);
+        } else {
+            /* Cannot happen: only parsed messages are queued. */
+            log_warn("dispatch: dropping an unparseable queued message");
+        }
+        mcp_msg_free(&m);
         queued_msg_free(q);
+        q = next;
     }
 }
 
@@ -668,7 +670,7 @@ void dispatch_on_state_change(struct dispatch *d, enum fsm_state new_state) {
         drain_queue(d);
         return;
     }
-    if (new_state == FSM_DRAINING && d->in_flight == 0) {
+    if (new_state == FSM_DRAINING && in_flight_count(d) == 0) {
         /* Entering DRAINING with nothing already in flight: there is
          * literally nothing to drain, so post IN_FLIGHT_ZERO
          * immediately. Without this the wrapper sits in DRAINING
@@ -701,13 +703,7 @@ static void drain_queue_with_error(struct dispatch *d,
             /* For -32001 envelopes, include backend identity so the
              * agent knows which backend failed (🎯T10). */
             cJSON *data = (code == -32001) ? build_backend_data(d) : NULL;
-            size_t elen = 0;
-            char *err = mcp_build_error_response(&m.id, code, message,
-                                                 data, &elen);
-            if (err != NULL) {
-                d->sink.send_upstream(d->sink.ctx, err, elen);
-                free(err);
-            }
+            answer_with_error(d, &m.id, code, message, data);
         } else {
             log_warn("dispatch: dropping queued %s during error drain",
                      m.method != NULL ? m.method : "(unparseable)");
@@ -749,11 +745,10 @@ int dispatch_replay_initialize(struct dispatch *d) {
                  d->queue_head != NULL ? "non-empty" : "empty");
         drain_queue_with_error(d, code, msg);
         free(upstream_msg);
-        /* No bytes landed, so no response is coming — don't leave
-         * replay_pending set; don't bump in_flight. */
+        /* No bytes landed, so no response is coming: replay_pending
+         * stays clear. */
         return -1;
     }
-    d->in_flight++;
     d->replay_pending = 1;
 
     /* Follow up with the initialized notification if we captured

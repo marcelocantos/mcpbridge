@@ -36,6 +36,8 @@ endif
 CORE_SRCS  = \
     src/log.c \
     src/util.c \
+    src/url.c \
+    src/strict_json.c \
     src/mcp.c \
     src/fsm.c \
     src/transport_stdio.c \
@@ -171,6 +173,8 @@ test: $(TEST_BINS) $(BIN) $(TEST_HELPERS)
 	@./tests/e2e_http_upstream_error_test.sh
 	@echo "==> tests/e2e_http_headers_from_file_test.sh"
 	@./tests/e2e_http_headers_from_file_test.sh
+	@echo "==> tests/e2e_http_refused_then_reload_test.sh"
+	@./tests/e2e_http_refused_then_reload_test.sh
 	@echo "==> tests/e2e_daemon_outage_test.sh"
 	@./tests/e2e_daemon_outage_test.sh
 	@echo "==> tests/e2e_sigkill_reap_test.sh"

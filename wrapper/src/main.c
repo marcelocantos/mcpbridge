@@ -340,7 +340,11 @@ static void sink_emit_event(void *ctx, enum fsm_event ev) {
          && c->pending_reload_seq == 0) {
             c->autonomous_cycle = 1;
         }
-        if (new_state == FSM_RUNNING && c->autonomous_cycle) {
+        /* The live state, not just new_state: draining the queue on
+         * entry to RUNNING can find the session stale again and start
+         * the next cycle before control returns here. */
+        if (new_state == FSM_RUNNING && c->fsm->state == FSM_RUNNING
+         && c->autonomous_cycle) {
             c->autonomous_cycle = 0;
             log_info("upstream: cycling — complete; agent session resumed");
         }
@@ -891,7 +895,7 @@ int main(int argc, char **argv) {
         t = transport_http_new(cfg->url);
         if (t == NULL) {
             log_error("transport_http_new(%s) failed: %s",
-                      cfg->url, strerror(errno));
+                      cfg->url_display, strerror(errno));
             config_free(cfg);
             return 1;
         }
@@ -959,7 +963,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (cfg->backend == CONFIG_BACKEND_HTTP) {
-        dispatch_set_backend_id(d, cfg->name, cfg->url);
+        /* The redacted form: this reaches the agent in error.data. */
+        dispatch_set_backend_id(d, cfg->name, cfg->url_display);
     }
     ctx.dispatch = d;
 

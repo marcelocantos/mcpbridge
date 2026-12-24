@@ -42,34 +42,87 @@ grep-ability.
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `schema` | int | yes | — | Schema version. Must be `2`. Schema v1 is no longer accepted. |
+| `schema` | int | yes | — | Schema version. Must be the integer `2` (not `2.0` or `"2"`). Schema v1 is no longer accepted. |
 | `name` | string | yes | — | Identifier the wrapper sends to the daemon on registration; the daemon routes reload broadcasts by this name. Must be unique across all loaded configs. |
 | `command` | string | one of `command`/`url` | — | **Stdio backend.** Absolute path to the wrapped server's binary. Tilde-expanded (`~/...`, `~user/...`) at parse time. |
 | `args` | array of string | no | `[]` | **Stdio backend.** Arguments passed verbatim to `execvp`; no shell expansion. |
-| `url` | string | one of `command`/`url` | — | **HTTP backend.** Plain `http://` URL to a localhost MCP Streamable HTTP endpoint. Host must be `localhost`, `127.0.0.1`, or `::1` — the IPv6 literal in either bare or RFC 3986 bracketed form (`http://[::1]:9000/mcp`). `https://` and remote hosts are out of scope for v1. |
-| `tool_call_timeout_ms` | int | no | `300000` | **Wrapper-only.** Bounds how long any single tool call may wait for the upstream, including connect-retry backoff. `0` disables the per-call deadline. The daemon's `Config` struct does not carry this field; it never needs it, because only the wrapper talks to the upstream. |
+| `url` | string | one of `command`/`url` | — | **HTTP backend.** Plain `http://` URL to a localhost MCP Streamable HTTP endpoint. Host must be `localhost`, `127.0.0.1`, or the bracketed IPv6 loopback `[::1]` (`http://[::1]:9000/mcp`). `https://` and remote hosts are out of scope for v1. See "The `url` grammar" below. |
+| `tool_call_timeout_ms` | int | no | `300000` | Bounds how long any single tool call may wait for the upstream, including connect-retry backoff. A non-negative integer; `0` disables the per-call deadline. Only the wrapper uses the value. The daemon checks it the same way, so a config the daemon lists is one the wrapper will start on. |
 | `headers` | object | no | — | **HTTP backend only** (a `command` backend with this key, even `{}`, is rejected). Extra request headers, name to literal value. For non-secret values only: the config file carries the value in the clear. |
 | `headers_from_file` | object | no | — | **HTTP backend only** (rejected on a `command` backend, even as `{}`). Extra request headers, name to the **absolute** path of a file (`~` and `~user` are expanded; a path that is still relative afterwards is rejected) whose contents are the value. Needs mcpbridge v0.11.0 or later. See below. |
 
 Exactly one of `command` or `url` must be set. The wrapper picks
-the backend based on which field is populated.
+the backend based on which field is populated. A field set to `null`
+counts as absent, and so does `command` or `url` set to `""`.
 
-Both validators also refuse input whose shape the two JSON parsers
-could read differently: a key repeated within one object, a `\u0000`
-escape or raw control byte inside a string, text after the closing
-brace, a config path that is not a regular file (a FIFO or directory
-is refused, not opened), and a `url` containing a space, control byte
-or DEL (it is copied into the HTTP request line). The `url` grammar is
-exactly `http://HOST[:PORT][/PATH]`: lower-case scheme, no userinfo,
-`HOST` one of the loopback names (case-sensitive), `PORT` 1 to 65535.
+Every field that is present (and not `null`) must have the type in the
+table, whether or not the chosen backend uses it: `"args": 5` is
+refused on a `url` backend too. Keys are case-sensitive. A key that
+differs from a field name only in letter case (`"URL"`, `"Name"`) is
+refused, because it would otherwise be an unknown key and silently
+ignored. Any other unknown key is ignored.
+
+### The strict JSON subset
+
+A config file is read by two JSON parsers: cJSON in the wrapper and
+Go's `encoding/json` in the daemon. They do not read every input the
+same way, so both validators first run the same byte-level check and
+refuse any file outside a subset on which the two parsers cannot
+disagree. The check is written out twice, function for function
+(`wrapper/src/strict_json.c`, `daemon/internal/config/strict.go`):
+
+- The file is one JSON object. Only space, tab, LF and CR may appear
+  before it, after it, or between tokens: no byte-order mark, no NUL,
+  no vertical tab or form feed, nothing after the closing brace.
+- Objects and arrays nest at most 64 deep.
+- A string holds no raw byte below 0x20 and only valid UTF-8. Its
+  escapes are `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and
+  `\uXXXX`, never `\u0000`, and a surrogate escape only as a
+  high-then-low pair.
+- A number is a plain integer: an optional `-`, no leading zero, at
+  most 9 digits, no fraction and no exponent. This holds for the whole
+  file, unknown keys included, so `"weight": 1.5` anywhere is refused.
+- No key is repeated within one object (compared after escapes are
+  decoded).
+
+The file itself must be a regular file of at most 1048576 bytes. A
+FIFO, directory or device at a config path is opened without blocking
+and then refused, so it fails at once instead of hanging the reader.
+
+### The `url` grammar
+
+```
+url  = "http://" host [ ":" port ] [ path ]
+host = "localhost" | "127.0.0.1" | "[::1]"
+port = 1 to 5 digits, value 1 to 65535 (default 80)
+path = "/" then anything, a query included (default "/")
+```
+
+- The scheme is lower case. The host is matched exactly: no userinfo,
+  no other spelling of a loopback address, and brackets only around
+  `::1` (`[127.0.0.1]`, `[localhost]` and a bare `::1` are refused).
+- The path is everything from the first `/` and is sent as the request
+  target, so a query is kept: `http://localhost:19419/mcp?user=me`.
+  A query needs a path before it (`http://localhost?x=1` is refused).
+  The path may be at most 255 bytes.
+- No byte may be a space, a control byte or DEL (the URL is copied into
+  the HTTP request line).
+- The wrapper's HTTP transport parses the URL with the same function
+  the wrapper's validator uses (`wrapper/src/url.c`), so a URL that
+  passes validation is one the transport can connect to.
+- A refused URL is never repeated in an error message, and a query is
+  shown as `?<redacted>` wherever the wrapper logs the URL or names the
+  backend in an error to the agent. Do not put a credential in the
+  URL all the same; use `headers_from_file`.
+
+### Two validators, one verdict
 
 Two independent implementations validate this schema: the wrapper's
 `wrapper/src/config.c` and the daemon's `daemon/internal/config`.
-Prose alone did not keep them in step — they had already diverged on
-bracketed IPv6 loopback URLs. `testdata/config-validation/cases.json`
-is the executable counterpart to this table: it names each fixture
-config and whether it is valid, and both validators are tested
-against it (`wrapper/tests/config_test.c`,
+Prose alone did not keep them in step. `testdata/config-validation/cases.json`
+is the executable counterpart to this page: it names each fixture
+config and whether it is valid, and both validators load every fixture
+from disk and are tested against it (`wrapper/tests/config_test.c`,
 `daemon/internal/config/corpus_test.go`). Change a validation rule
 here and the corpus must change with it, or `make test` goes red.
 
@@ -159,10 +212,19 @@ the same way but never reads the files.
 ### Upstream refusals
 
 A `401` or `403` from the upstream is reported to the agent as a
-`-32003` error carrying the status and reason ("upstream answered HTTP
-401 Unauthorized (the request was refused; ...)"). It is never treated
+`-32003` error carrying the status ("upstream answered HTTP 401
+Unauthorized (the request was refused; ...)"). It is never treated
 as a lost session, so it does not trigger a re-initialise. Other `4xx`
 answers with a live session still do, as before.
+
+The words after the status code are the wrapper's own, chosen from the
+code. Nothing the upstream writes in a failed response (its reason
+phrase, headers or body) is copied into the error or the log: an
+upstream that answers `401 bad token <the header it was sent>` would
+otherwise hand the credential to the agent.
+
+A request the wrapper answers with an error is answered once. A
+refused call is not answered again when the backend is next reloaded.
 
 ## Example configs
 

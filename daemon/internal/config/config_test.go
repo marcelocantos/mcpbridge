@@ -395,3 +395,60 @@ func TestParseRejectsHeaderShapes(t *testing.T) {
 		t.Errorf("error must exist and not echo the value: %v", err)
 	}
 }
+
+// A refused URL may hold a credential (a userinfo, a token in the
+// query). The error gives the reason and no part of the URL.
+func TestRefusedURLIsNotEchoed(t *testing.T) {
+	urls := []string{
+		"http://user:SECRETPASSWORD@localhost/mcp",
+		"http://SECRETTOKEN@127.0.0.1:9000/mcp",
+		"https://localhost/mcp?token=SECRETQUERY",
+		"http://example.com/SECRETPATH",
+		"http://localhost:99999/mcp?token=SECRETQUERY",
+		"http://[::1]x/SECRETPATH",
+	}
+	for _, u := range urls {
+		_, err := ParseBytes("t.json", []byte(`{"schema":2,"name":"x","url":"`+u+`"}`))
+		if err == nil {
+			t.Errorf("%s: accepted", u)
+			continue
+		}
+		if strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("the error repeats part of the url: %v", err)
+		}
+	}
+}
+
+// Keys are matched exactly. Struct decoding used to match "URL" onto
+// url (and fold some non-ASCII letters), where the wrapper saw an
+// unknown key.
+func TestKeysAreCaseSensitive(t *testing.T) {
+	if _, err := ParseBytes("t.json", []byte(
+		`{"schema":2,"name":"x","command":"/bin/true","URL":"http://localhost/"}`)); err == nil {
+		t.Error("a case-variant of a field name was accepted")
+	}
+	cfg, err := ParseBytes("t.json", []byte(
+		`{"schema":2,"name":"x","command":"/bin/true","ſchema":1,"url2":"http://localhost/"}`))
+	if err != nil {
+		t.Fatalf("unknown keys must be ignored: %v", err)
+	}
+	if cfg.Schema != 2 || cfg.URL != "" || cfg.Backend() != BackendStdio {
+		t.Errorf("unknown keys leaked into the config: %+v", cfg)
+	}
+}
+
+// ParseBytes fills the same fields struct decoding used to.
+func TestParsePopulatesHTTPFields(t *testing.T) {
+	cfg, err := ParseBytes("t.json", []byte(`{"schema":2,"name":"s",
+		"url":"http://[::1]:3030/mcp?user=me",
+		"tool_call_timeout_ms":1000,
+		"headers":{"X-A":"v"},
+		"headers_from_file":{"X-B":"/tmp/cred"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.URL != "http://[::1]:3030/mcp?user=me" || cfg.Headers["X-A"] != "v" ||
+		cfg.HeadersFromFile["X-B"] != "/tmp/cred" || cfg.Name != "s" || cfg.Path != "t.json" {
+		t.Errorf("fields not populated: %+v", cfg)
+	}
+}
