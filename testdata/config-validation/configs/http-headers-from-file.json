@@ -1,0 +1,8 @@
+{
+  "schema": 2,
+  "name": "hff",
+  "url": "http://127.0.0.1:3030/mcp",
+  "headers_from_file": {
+    "X-Spyder-Local-Auth": "~/.spyder/local-auth"
+  }
+}

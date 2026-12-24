@@ -84,6 +84,41 @@
       "file": "vestigial-scheduler-fields.json",
       "valid": true,
       "why": "source/upgrade/check_interval were retired in v0.8.0 and must still load, ignored"
+    },
+    {
+      "file": "http-headers-from-file.json",
+      "valid": true,
+      "why": "headers_from_file names a file read per request; the config carries a path, never the value"
+    },
+    {
+      "file": "http-headers-literal.json",
+      "valid": true,
+      "why": "headers holds literal non-secret values"
+    },
+    {
+      "file": "stdio-headers.json",
+      "valid": false,
+      "why": "headers apply only to an http backend"
+    },
+    {
+      "file": "http-header-reserved.json",
+      "valid": false,
+      "why": "headers mcpbridge writes itself cannot be overridden"
+    },
+    {
+      "file": "http-header-bad-name.json",
+      "valid": false,
+      "why": "a header name must be an RFC 7230 token"
+    },
+    {
+      "file": "http-header-duplicate.json",
+      "valid": false,
+      "why": "a header may not appear in both objects (case-insensitive)"
+    },
+    {
+      "file": "http-header-file-not-string.json",
+      "valid": false,
+      "why": "headers_from_file values must be non-empty path strings"
     }
   ]
 }

@@ -8,6 +8,7 @@
 #include <cJSON.h>
 
 #include <errno.h>
+#include <strings.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -176,6 +177,109 @@ static int validate_url(const char *url, const char *path) {
     return 1;
 }
 
+/* ---------- Extra request headers ---------- */
+
+/* Headers the transport writes itself; a config may not override them. */
+static const char *const reserved_headers[] = {
+    "host", "content-length", "content-type", "accept", "connection",
+    "transfer-encoding", "mcp-session-id", "mcp-protocol-version",
+};
+
+static int header_name_ok(const char *n) {
+    if (n[0] == '\0') {
+        return 0;
+    }
+    for (const char *p = n; *p != '\0'; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= 'a' && ch <= 'z') || strchr("!#$%&'*+-.^_`|~", ch) != NULL)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int header_value_ok(const char *v) {
+    for (const char *p = v; *p != '\0'; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch > 0x7e) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int header_taken(const struct config *c, const char *name) {
+    for (int i = 0; i < c->headers_count; i++) {
+        if (strcasecmp(c->headers[i].name, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Parse one of the two header objects ("headers" holds literal values,
+ * "headers_from_file" holds file paths) into c->headers. Returns 1 on
+ * success, 0 after writing a message to stderr. Error messages name
+ * the header and the key, never a value. */
+static int load_headers(struct config *c, cJSON *root, const char *key,
+                        int from_file, const char *path) {
+    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (obj == NULL || cJSON_IsNull(obj)) {
+        return 1;
+    }
+    if (!cJSON_IsObject(obj)) {
+        fprintf(stderr, "mcpbridge: %s: \"%s\" must be an object of header name to string\n",
+                path, key);
+        return 0;
+    }
+    cJSON *item;
+    cJSON_ArrayForEach(item, obj) {
+        const char *name = item->string;
+        if (name == NULL || !header_name_ok(name)) {
+            fprintf(stderr, "mcpbridge: %s: \"%s\": invalid header name\n", path, key);
+            return 0;
+        }
+        for (size_t i = 0; i < array_len(reserved_headers); i++) {
+            if (strcasecmp(name, reserved_headers[i]) == 0) {
+                fprintf(stderr, "mcpbridge: %s: \"%s\": header %s is set by mcpbridge and cannot be overridden\n",
+                        path, key, name);
+                return 0;
+            }
+        }
+        if (header_taken(c, name)) {
+            fprintf(stderr, "mcpbridge: %s: header %s is configured more than once\n", path, name);
+            return 0;
+        }
+        if (!cJSON_IsString(item) || item->valuestring[0] == '\0') {
+            fprintf(stderr, "mcpbridge: %s: \"%s\": header %s must be a non-empty string\n",
+                    path, key, name);
+            return 0;
+        }
+        struct config_header h = {0};
+        h.name = xstrdup(name);
+        if (from_file) {
+            h.file = expand_tilde(item->valuestring);
+            if (h.file == NULL) {
+                free(h.name);
+                return 0;
+            }
+        } else {
+            if (!header_value_ok(item->valuestring)) {
+                fprintf(stderr, "mcpbridge: %s: \"%s\": header %s has a byte outside printable ASCII\n",
+                        path, key, name);
+                free(h.name);
+                return 0;
+            }
+            h.value = xstrdup(item->valuestring);
+        }
+        c->headers = xrealloc(c->headers,
+                              (size_t)(c->headers_count + 1) * sizeof(*c->headers));
+        c->headers[c->headers_count++] = h;
+    }
+    return 1;
+}
+
 /* ---------- Loader ---------- */
 
 static const char migration_hint_v1[] =
@@ -198,6 +302,12 @@ void config_free(struct config *c) {
         free(c->args);
     }
     free(c->url);
+    for (int i = 0; i < c->headers_count; i++) {
+        free(c->headers[i].name);
+        free(c->headers[i].value);
+        free(c->headers[i].file);
+    }
+    free(c->headers);
     free(c->source_path);
     free(c);
 }
@@ -323,6 +433,21 @@ struct config *config_load(const char *path) {
             goto fail;
         }
         c->url = xstrdup(url->valuestring);
+        if (!load_headers(c, root, "headers", 0, path) ||
+            !load_headers(c, root, "headers_from_file", 1, path)) {
+            goto fail;
+        }
+    }
+    if (has_cmd) {
+        static const char *const http_only[] = {"headers", "headers_from_file"};
+        for (size_t i = 0; i < array_len(http_only); i++) {
+            cJSON *o = cJSON_GetObjectItemCaseSensitive(root, http_only[i]);
+            if (o != NULL && !cJSON_IsNull(o)) {
+                fprintf(stderr, "mcpbridge: %s: \"%s\" applies only to a \"url\" backend\n",
+                        path, http_only[i]);
+                goto fail;
+            }
+        }
     }
 
     cJSON_Delete(root);

@@ -49,6 +49,9 @@ grep-ability.
 | `url` | string | one of `command`/`url` | — | **HTTP backend.** Plain `http://` URL to a localhost MCP Streamable HTTP endpoint. Host must be `localhost`, `127.0.0.1`, or `::1` — the IPv6 literal in either bare or RFC 3986 bracketed form (`http://[::1]:9000/mcp`). `https://` and remote hosts are out of scope for v1. |
 | `tool_call_timeout_ms` | int | no | `300000` | **Wrapper-only.** Bounds how long any single tool call may wait for the upstream, including connect-retry backoff. `0` disables the per-call deadline. The daemon's `Config` struct does not carry this field; it never needs it, because only the wrapper talks to the upstream. |
 
+| `headers` | object | no | — | **HTTP backend only.** Extra request headers, name to literal value. For non-secret values. |
+| `headers_from_file` | object | no | — | **HTTP backend only.** Extra request headers, name to the path of a file (tilde-expanded) whose contents are the value. See below. |
+
 Exactly one of `command` or `url` must be set. The wrapper picks
 the backend based on which field is populated.
 
@@ -67,6 +70,40 @@ here and the corpus must change with it, or `make test` goes red.
 > they were removed in v0.8.0 when the daemon's upgrade-polling
 > backends were retired. Existing config files with these fields
 > continue to load without error.
+
+## Request headers and credentials
+
+An HTTP backend that gates verbs on a header (for example spyder's
+`X-Spyder-Local-Auth`) needs the wrapper to send it. Put the **path**
+of the credential file in `headers_from_file`; the credential itself
+never enters the config:
+
+```json
+{
+  "schema": 2,
+  "name": "spyder",
+  "url": "http://127.0.0.1:3030/mcp",
+  "headers_from_file": { "X-Spyder-Local-Auth": "~/.spyder/local-auth" }
+}
+```
+
+- The file is read **before every request**, so a rotated credential
+  is picked up without restarting anything. Leading and trailing
+  whitespace (including the final newline) is trimmed.
+- A missing, unreadable, empty, over-4096-byte, non-regular or
+  non-printable-ASCII file fails **that request** with a JSON-RPC
+  error (`-32003`, "upstream request failed: cannot read file <path>
+  for request header <name>: <reason>") and a line on the wrapper's
+  stderr. The request is not sent. The next request retries the file.
+- The value is never logged, echoed in an error, or stored in the
+  config. Only the header name and file path appear in messages.
+- A header name must be an RFC 7230 token and may appear once across
+  both objects (case-insensitive). The headers mcpbridge writes itself
+  (`Host`, `Content-Length`, `Content-Type`, `Accept`, `Connection`,
+  `Transfer-Encoding`, `MCP-Session-Id`, `MCP-Protocol-Version`)
+  cannot be overridden.
+- Both objects are rejected on a `command` backend. The daemon
+  validates them but never reads the files.
 
 ## Example configs
 

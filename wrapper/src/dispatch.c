@@ -3,6 +3,8 @@
 
 #include "dispatch.h"
 
+#include <stdio.h>
+
 #include "fsm.h"
 #include "log.h"
 #include "mcp.h"
@@ -278,6 +280,20 @@ static cJSON *build_backend_data(const struct dispatch *d) {
     return data;
 }
 
+/* The message for a -32003 "upstream request failed" error: the base
+ * text, plus the transport's reason when it has one. Caller frees. */
+static char *upstream_error_message(const struct dispatch *d, const char *base) {
+    const char *detail = d->sink.error_detail != NULL
+        ? d->sink.error_detail(d->sink.ctx) : NULL;
+    if (detail == NULL) {
+        return xstrdup(base);
+    }
+    size_t n = strlen(base) + strlen(detail) + 3;
+    char *msg = xmalloc(n);
+    snprintf(msg, n, "%s: %s", base, detail);
+    return msg;
+}
+
 /* Store a copy of the given bytes in *dst / *dst_len, replacing any
  * prior content. Used to cache the initialize request and the
  * initialized notification on first sighting. */
@@ -416,11 +432,13 @@ void dispatch_on_upstream(struct dispatch *d, const struct mcp_msg *m) {
             if (m->kind == MCP_KIND_REQUEST) {
                 d->in_flight--;
                 size_t elen = 0;
+                char *emsg = upstream_error_message(
+                    d, "mcpbridge: upstream request failed");
                 char *err = mcp_build_error_response(
-                    &m->id, -32003,
-                    "mcpbridge: upstream request failed",
+                    &m->id, -32003, emsg,
                     build_backend_data(d),
                     &elen);
+                free(emsg);
                 if (err != NULL) {
                     d->sink.send_upstream(d->sink.ctx, err, elen);
                     free(err);
@@ -720,14 +738,17 @@ int dispatch_replay_initialize(struct dispatch *d) {
          * FSM back to RUNNING. The wrapper stays alive; the next agent
          * request triggers a fresh recovery cycle. */
         int code = (rc == DISPATCH_SEND_TIMEOUT) ? -32001 : -32003;
-        const char *msg = (rc == DISPATCH_SEND_TIMEOUT)
-            ? "mcpbridge: upstream unreachable past timeout during reinit"
-            : "mcpbridge: upstream request failed during reinit";
+        char *upstream_msg = (rc == DISPATCH_SEND_TIMEOUT)
+            ? xstrdup("mcpbridge: upstream unreachable past timeout during reinit")
+            : upstream_error_message(
+                  d, "mcpbridge: upstream request failed during reinit");
+        const char *msg = upstream_msg;
         log_warn("dispatch: replay initialize failed (%s); "
                  "draining %s queue with errors",
                  rc == DISPATCH_SEND_TIMEOUT ? "timeout" : "upstream error",
                  d->queue_head != NULL ? "non-empty" : "empty");
         drain_queue_with_error(d, code, msg);
+        free(upstream_msg);
         /* No bytes landed, so no response is coming — don't leave
          * replay_pending set; don't bump in_flight. */
         return -1;

@@ -298,6 +298,11 @@ static int sink_send_child(void *ctx, const void *bytes, size_t n) {
     return DISPATCH_SEND_FATAL;
 }
 
+static const char *sink_error_detail(void *ctx) {
+    struct loop_ctx *c = ctx;
+    return transport_http_last_error(c->transport);
+}
+
 static void sink_emit_event(void *ctx, enum fsm_event ev) {
     struct loop_ctx *c = ctx;
     enum fsm_state old = c->fsm->state;
@@ -891,6 +896,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         transport_http_set_call_timeout(t, cfg->tool_call_timeout_ms);
+        if (cfg->headers_count > 0) {
+            struct transport_http_header *hh =
+                xcalloc((size_t)cfg->headers_count, sizeof(*hh));
+            for (int hi = 0; hi < cfg->headers_count; hi++) {
+                hh[hi].name  = cfg->headers[hi].name;
+                hh[hi].value = cfg->headers[hi].value;
+                hh[hi].file  = cfg->headers[hi].file;
+            }
+            transport_http_set_headers(t, hh, cfg->headers_count);
+            free(hh);
+        }
         /* HTTP backends have no child binary on the local filesystem
          * for the daemon's watcher to track. Reporting the URL here
          * caused the daemon to lstat() the URL string as a path. */
@@ -930,6 +946,7 @@ int main(int argc, char **argv) {
     struct dispatch_sink sink = {
         .send_upstream = sink_send_upstream,
         .send_child    = sink_send_child,
+        .error_detail  = sink_error_detail,
         .emit_event    = sink_emit_event,
         .ctx           = &ctx,
     };

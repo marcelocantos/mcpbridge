@@ -52,4 +52,27 @@ struct transport *transport_http_new(const char *url);
  * takes effect on the next send. */
 void transport_http_set_call_timeout(struct transport *t, int timeout_ms);
 
+/* One extra request header. Exactly one of `value` (literal) and
+ * `file` is non-NULL. A `file` header takes its value from the
+ * contents of that file, read afresh before every request (so a
+ * rotated credential is picked up without a restart); leading and
+ * trailing whitespace is trimmed, and the value is never logged or
+ * echoed in an error. */
+struct transport_http_header {
+    const char *name;
+    const char *value;
+    const char *file;
+};
+
+/* Copy `n` extra headers onto every request. Replaces any earlier
+ * set. Names must already be validated (config.c does so). */
+void transport_http_set_headers(struct transport *t,
+                                const struct transport_http_header *hdrs,
+                                int n);
+
+/* Why the most recent send() failed with a cause worth showing the
+ * agent (an unreadable header file), or NULL. Valid until the next
+ * send(). Never contains a header value. */
+const char *transport_http_last_error(const struct transport *t);
+
 #endif /* MCPBRIDGE_TRANSPORT_HTTP_H */

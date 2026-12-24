@@ -75,6 +75,10 @@ struct dispatch_sink {
     int  (*send_child)(void *ctx, const void *bytes, size_t n);
     /* Raise an FSM event (e.g. INITIALIZE_OK, IN_FLIGHT_ZERO). */
     void (*emit_event)(void *ctx, enum fsm_event ev);
+    /* Optional. After send_child returns DISPATCH_SEND_UPSTREAM_ERROR,
+     * returns a short reason worth showing the agent (for example an
+     * unreadable credential file), or NULL. Never a secret. */
+    const char *(*error_detail)(void *ctx);
     void *ctx;
 };
 

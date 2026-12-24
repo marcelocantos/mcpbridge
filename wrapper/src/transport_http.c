@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -872,8 +873,21 @@ static void msg_queue_clear(struct msg_queue *q) {
  * transport_http: self and vtable
  * ============================================================= */
 
+struct extra_header {
+    char *name;
+    char *value;   /* literal, or NULL */
+    char *file;    /* read per request, or NULL */
+};
+
 struct http_self {
     struct http_url   url;
+
+    /* Extra request headers (config "headers" / "headers_from_file"). */
+    struct extra_header *extra;
+    int                  extra_count;
+
+    /* Reason for the last failed send, for the agent. Never a value. */
+    char              last_error[512];
     char             *session_id;       /* NULL until initialize response */
     int               started;
 
@@ -1111,6 +1125,108 @@ static int tcp_connect_with_backoff(const char *host, int port,
     }
 }
 
+/* =============================================================
+ * Extra request headers
+ * ============================================================= */
+
+#define HEADER_FILE_MAX 4096
+
+/* Read a header value from `path` into `out` (cap bytes, NUL-terminated),
+ * trimming surrounding whitespace. Returns 0, or -1 after writing a
+ * reason to h->last_error. The value is never written to any message. */
+static int read_header_file(struct http_self *h, const struct extra_header *e,
+                            char *out, size_t cap) {
+    int fd = open(e->file, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(h->last_error, sizeof(h->last_error),
+                 "cannot read file %s for request header %s: %s",
+                 e->file, e->name, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        snprintf(h->last_error, sizeof(h->last_error),
+                 "%s for request header %s is not a regular file",
+                 e->file, e->name);
+        close(fd);
+        return -1;
+    }
+    size_t len = 0;
+    for (;;) {
+        ssize_t r = read(fd, out + len, cap - len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            snprintf(h->last_error, sizeof(h->last_error),
+                     "cannot read file %s for request header %s: %s",
+                     e->file, e->name, strerror(errno));
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        len += (size_t)r;
+        if (len >= cap) {
+            snprintf(h->last_error, sizeof(h->last_error),
+                     "file %s for request header %s is larger than %d bytes",
+                     e->file, e->name, HEADER_FILE_MAX);
+            close(fd);
+            return -1;
+        }
+    }
+    close(fd);
+    size_t start = 0;
+    while (start < len && isspace((unsigned char)out[start])) start++;
+    while (len > start && isspace((unsigned char)out[len - 1])) len--;
+    if (len == start) {
+        snprintf(h->last_error, sizeof(h->last_error),
+                 "file %s for request header %s is empty",
+                 e->file, e->name);
+        return -1;
+    }
+    memmove(out, out + start, len - start);
+    len -= start;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)out[i];
+        if (ch < 0x20 || ch > 0x7e) {
+            snprintf(h->last_error, sizeof(h->last_error),
+                     "file %s for request header %s has a byte outside "
+                     "printable ASCII", e->file, e->name);
+            return -1;
+        }
+    }
+    out[len] = '\0';
+    return 0;
+}
+
+/* Render every extra header as "Name: value\r\n" lines into a fresh
+ * string (caller frees). File-backed values are read now. Returns NULL
+ * on failure with h->last_error set. */
+static char *build_extra_headers(struct http_self *h) {
+    size_t cap = 1;
+    for (int i = 0; i < h->extra_count; i++) {
+        cap += strlen(h->extra[i].name) + 4
+             + (h->extra[i].file != NULL ? HEADER_FILE_MAX + 1
+                                         : strlen(h->extra[i].value));
+    }
+    char *out = xmalloc(cap);
+    size_t used = 0;
+    out[0] = '\0';
+    for (int i = 0; i < h->extra_count; i++) {
+        const struct extra_header *e = &h->extra[i];
+        char fbuf[HEADER_FILE_MAX + 1];
+        const char *value = e->value;
+        if (e->file != NULL) {
+            if (read_header_file(h, e, fbuf, sizeof(fbuf)) != 0) {
+                free(out);
+                return NULL;
+            }
+            value = fbuf;
+        }
+        used += (size_t)snprintf(out + used, cap - used, "%s: %s\r\n",
+                                 e->name, value);
+    }
+    return out;
+}
+
 /* Build and write the POST request, then read and parse the
  * response. Queues any inbound MCP messages into h->queue and
  * captures the session id. Returns 0 on success, -1 on error. */
@@ -1120,9 +1236,20 @@ static int http_post_once(struct http_self *h,
     if (h->call_timeout_ms > 0) {
         deadline_ms = http_monotonic_ms() + (long long)h->call_timeout_ms;
     }
+    /* Resolve configured headers first: a missing credential file
+     * fails this request at once and visibly, not after a connect
+     * retry loop. */
+    h->last_error[0] = '\0';
+    char *extra = build_extra_headers(h);
+    if (extra == NULL) {
+        log_error("http: %s", h->last_error);
+        errno = EPROTO;
+        return -1;
+    }
     int fd = tcp_connect_with_backoff(h->url.host, h->url.port,
                                       deadline_ms);
     if (fd < 0) {
+        free(extra);
         return -1;
     }
 
@@ -1131,7 +1258,7 @@ static int http_post_once(struct http_self *h,
      * rather than a fixed 1 KiB that could drop the tail. */
     const char *sid = (h->session_id != NULL) ? h->session_id : "";
     size_t header_cap = 256 + sizeof(h->url.host) + sizeof(h->url.path)
-                      + strlen(sid);
+                      + strlen(sid) + strlen(extra);
     char *header = xmalloc(header_cap);
     int n = snprintf(header, header_cap,
         "POST %s HTTP/1.1\r\n"
@@ -1140,6 +1267,7 @@ static int http_post_once(struct http_self *h,
         "Accept: application/json, text/event-stream\r\n"
         "MCP-Protocol-Version: %s\r\n"
         "%s%s%s"
+        "%s"
         "Content-Length: %zu\r\n"
         "Connection: close\r\n"
         "\r\n",
@@ -1149,7 +1277,9 @@ static int http_post_once(struct http_self *h,
         sid[0] ? "MCP-Session-Id: " : "",
         sid[0] ? sid : "",
         sid[0] ? "\r\n" : "",
+        extra,
         body_len);
+    free(extra);
     if (n <= 0 || (size_t)n >= header_cap) {
         log_error("http: request header overflow (n=%d)", n);
         free(header);
@@ -1406,6 +1536,12 @@ static void http_destroy(void *vself) {
     struct http_self *h = vself;
     if (h == NULL) return;
     http_stop(h);
+    for (int i = 0; i < h->extra_count; i++) {
+        free(h->extra[i].name);
+        free(h->extra[i].value);
+        free(h->extra[i].file);
+    }
+    free(h->extra);
     free(h);
 }
 
@@ -1456,4 +1592,34 @@ void transport_http_set_call_timeout(struct transport *t, int timeout_ms) {
     struct http_self *h = t->self;
     if (timeout_ms < 0) timeout_ms = 0;
     h->call_timeout_ms = timeout_ms;
+}
+
+void transport_http_set_headers(struct transport *t,
+                                const struct transport_http_header *hdrs,
+                                int n) {
+    if (t == NULL || t->ops != &http_ops) {
+        return;
+    }
+    struct http_self *h = t->self;
+    for (int i = 0; i < h->extra_count; i++) {
+        free(h->extra[i].name);
+        free(h->extra[i].value);
+        free(h->extra[i].file);
+    }
+    free(h->extra);
+    h->extra = n > 0 ? xcalloc((size_t)n, sizeof(*h->extra)) : NULL;
+    h->extra_count = n > 0 ? n : 0;
+    for (int i = 0; i < h->extra_count; i++) {
+        h->extra[i].name  = xstrdup(hdrs[i].name);
+        h->extra[i].value = hdrs[i].value != NULL ? xstrdup(hdrs[i].value) : NULL;
+        h->extra[i].file  = hdrs[i].file  != NULL ? xstrdup(hdrs[i].file)  : NULL;
+    }
+}
+
+const char *transport_http_last_error(const struct transport *t) {
+    if (t == NULL || t->ops != &http_ops) {
+        return NULL;
+    }
+    const struct http_self *h = t->self;
+    return h->last_error[0] != '\0' ? h->last_error : NULL;
 }

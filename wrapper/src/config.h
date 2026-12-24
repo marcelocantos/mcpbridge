@@ -22,6 +22,14 @@ enum config_backend {
     CONFIG_BACKEND_HTTP  = 2,
 };
 
+/* One extra HTTP request header (HTTP backend only). Exactly one of
+ * value (literal) and file (read at request time) is non-NULL. */
+struct config_header {
+    char *name;   /* RFC 7230 token */
+    char *value;  /* literal value, or NULL */
+    char *file;   /* tilde-expanded path whose contents are the value, or NULL */
+};
+
 struct config {
     enum config_backend backend;
 
@@ -38,6 +46,11 @@ struct config {
 
     /* Http backend. Owned by the config. */
     char *url;
+
+    /* Extra request headers for the http backend, from the
+     * "headers" and "headers_from_file" objects. Owned by the config. */
+    struct config_header *headers;
+    int                   headers_count;
 
     /* Per-tool-call timeout (milliseconds). Bounds how long any
      * single tool call may wait for the upstream — including any

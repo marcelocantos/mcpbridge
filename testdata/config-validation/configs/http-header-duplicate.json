@@ -1,0 +1,11 @@
+{
+  "schema": 2,
+  "name": "hd",
+  "url": "http://127.0.0.1:3030/mcp",
+  "headers": {
+    "X-A": "v"
+  },
+  "headers_from_file": {
+    "x-a": "/tmp/f"
+  }
+}

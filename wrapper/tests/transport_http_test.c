@@ -1583,6 +1583,175 @@ static void test_session_id_outside_visible_ascii_is_rejected(void) {
     waitpid(child, &st, 0);
 }
 
+/* ==========================================================
+ * Extra request headers (config "headers" / "headers_from_file").
+ * ========================================================== */
+
+/* Serves `nreq` POSTs on a fresh loopback port. For each, writes one
+ * byte to the returned fd: 1 if the request carried "X-Test: <expect[i]>"
+ * and "X-Static: literal", else 0. Answers 200 with a JSON result. */
+static int start_header_peer(const char *const *expect, int nreq,
+                             int *match_fd, pid_t *child) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return -1; }
+    if (pid == 0) {
+        close(pipefd[0]);
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(0x7F000001);
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) _exit(11);
+        if (listen(srv, 2) != 0) _exit(12);
+        socklen_t alen = sizeof(addr);
+        if (getsockname(srv, (struct sockaddr *)&addr, &alen) != 0) _exit(13);
+        uint32_t port_be = (uint32_t)addr.sin_port;
+        if (write(pipefd[1], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) _exit(14);
+        for (int req = 0; req < nreq; req++) {
+            int c = accept(srv, NULL, NULL);
+            if (c < 0) _exit(15);
+            char buf[8192];
+            size_t hdr_end = 0;
+            if (read_req_headers(c, buf, sizeof(buf), &hdr_end) != 0) _exit(16);
+            char match = (has_header(buf, hdr_end, "X-Test", expect[req])
+                       && has_header(buf, hdr_end, "X-Static", "literal")
+                       && !has_header(buf, hdr_end, "X-Injected", "1")) ? 1 : 0;
+            if (write(pipefd[1], &match, 1) != 1) _exit(19);
+            const char *json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+            char resp[512];
+            int n = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                strlen(json), json);
+            (void)write(c, resp, (size_t)n);
+            close(c);
+        }
+        _exit(0);
+    }
+    close(pipefd[1]);
+    *child = pid;
+    *match_fd = pipefd[0];
+    uint32_t port_be = 0;
+    if (read(pipefd[0], &port_be, sizeof(port_be)) != (ssize_t)sizeof(port_be)) {
+        close(pipefd[0]);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        return -1;
+    }
+    return (int)ntohs((uint16_t)port_be);
+}
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f != NULL) { fputs(text, f); fclose(f); }
+}
+
+static int send_init(struct transport *t) {
+    const char init[] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n";
+    return transport_send(t, init, sizeof(init) - 1);
+}
+
+/* The credential file is read before every request, so a missing or
+ * bad file fails that request visibly (EPROTO plus a reason naming the
+ * header and file, never the value) and the next request recovers once
+ * the file is fixed; a rotated value is picked up without a restart;
+ * and the value is never logged. */
+static void test_headers_from_file(void) {
+    const char secret1[] = "FAKE-LOCAL-AUTH-0123456789-not-real";
+    const char secret2[] = "FAKE-ROTATED-9876543210-not-real";
+    const char *expect[] = { secret1, secret2 };
+    int match_fd = -1;
+    pid_t child = -1;
+    int port = start_header_peer(expect, 2, &match_fd, &child);
+    CHECK(port > 0, "header peer started");
+    if (port <= 0) return;
+
+    char path[] = "/tmp/mcpb-hdrfile-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "credential temp file");
+    if (fd < 0) return;
+    close(fd);
+    unlink(path);                       /* start with the file missing */
+
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+    struct transport *t = transport_http_new(url);
+    transport_http_set_call_timeout(t, 1000);
+    struct transport_http_header hh[] = {
+        { "X-Test",   NULL,      path },
+        { "X-Static", "literal", NULL },
+    };
+    transport_http_set_headers(t, hh, 2);
+    CHECK(transport_start(t) == 0, "start");
+
+    char logpath[] = "/tmp/mcpb-hdrlog-XXXXXX";
+    int log_fd = mkstemp(logpath);
+    fflush(stderr);
+    int saved_err = dup(STDERR_FILENO);
+    dup2(log_fd, STDERR_FILENO);
+    log_set_level(LOG_DEBUG);
+
+    errno = 0;
+    int rc = send_init(t);
+    int err = errno;
+    CHECK(rc == -1 && err == EPROTO, "a missing credential file fails the request");
+    const char *why = transport_http_last_error(t);
+    CHECK(why != NULL && strstr(why, path) != NULL && strstr(why, "X-Test") != NULL,
+          "the failure names the file and the header");
+
+    char body[128];
+    snprintf(body, sizeof(body), "  %s \n\n", secret1);   /* trimmed on read */
+    write_file(path, body);
+    rc = send_init(t);
+    CHECK(rc == 0, "the request succeeds once the file exists");
+    char m = 0;
+    CHECK(read(match_fd, &m, 1) == 1 && m == 1,
+          "the file's trimmed contents and the literal header were sent");
+    struct one_msg got = {0};
+    transport_pump(t, capture_one, &got);
+
+    write_file(path, secret2);
+    rc = send_init(t);
+    CHECK(rc == 0, "rotated credential: request succeeds");
+    m = 0;
+    CHECK(read(match_fd, &m, 1) == 1 && m == 1, "the rotated value is sent");
+
+    write_file(path, "bad\nX-Injected: 1");
+    errno = 0;
+    rc = send_init(t);
+    CHECK(rc == -1 && errno == EPROTO, "a value with a newline is refused");
+    write_file(path, "   \n");
+    errno = 0;
+    rc = send_init(t);
+    CHECK(rc == -1 && errno == EPROTO, "an empty credential file is refused");
+
+    fflush(stderr);
+    log_set_level(LOG_INFO);
+    dup2(saved_err, STDERR_FILENO);
+    close(saved_err);
+    char *text = calloc(1, 64 * 1024);
+    ssize_t n = text != NULL ? pread(log_fd, text, 64 * 1024 - 1, 0) : -1;
+    close(log_fd);
+    unlink(logpath);
+    CHECK(n > 0, "log was captured");
+    if (n > 0) {
+        CHECK(strstr(text, path) != NULL, "the failure was logged");
+        CHECK(strstr(text, secret1) == NULL && strstr(text, secret2) == NULL,
+              "no credential value is in the log");
+    }
+    CHECK(why == NULL || strstr(why, secret1) == NULL, "the reason has no value");
+    free(text);
+
+    unlink(path);
+    transport_destroy(t);
+    close(match_fd);
+    int st = 0;
+    waitpid(child, &st, 0);
+}
+
 static void test_connection_refused(void) {
     /* Port 1 is privileged and reliably unbound on dev machines;
      * a connect attempt gets ECONNREFUSED. Under 🎯T7.1 the
@@ -1620,6 +1789,7 @@ int main(void) {
     test_long_session_id_is_not_truncated();
     test_session_id_is_not_logged();
     test_session_id_outside_visible_ascii_is_rejected();
+    test_headers_from_file();
     test_connection_refused();
     test_round_trip();
     test_payload_sizes();

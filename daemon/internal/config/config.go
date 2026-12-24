@@ -63,6 +63,13 @@ type Config struct {
 	Args    []string `json:"args,omitempty"`
 	URL     string   `json:"url,omitempty"`
 
+	// HTTP backend only: extra request headers. Headers holds literal
+	// values; HeadersFromFile maps a header name to a file whose
+	// contents (read by the wrapper before every request) are the
+	// value. The daemon only validates them.
+	Headers         map[string]string `json:"headers,omitempty"`
+	HeadersFromFile map[string]string `json:"headers_from_file,omitempty"`
+
 	Path string `json:"-"` // absolute path of the source file
 }
 
@@ -137,6 +144,9 @@ func validateConnection(path string, c *Config) error {
 	}
 
 	if hasCmd {
+		if len(c.Headers) > 0 || len(c.HeadersFromFile) > 0 {
+			return fmt.Errorf("%s: \"headers\" and \"headers_from_file\" apply only to a \"url\" backend", path)
+		}
 		expanded, err := ExpandTilde(c.Command)
 		if err != nil {
 			return fmt.Errorf("%s: expand command: %w", path, err)
@@ -159,6 +169,66 @@ func validateConnection(path string, c *Config) error {
 	if !isLoopback(u.Hostname()) {
 		return fmt.Errorf("%s: url host must be loopback (localhost / 127.0.0.1 / ::1); got %q",
 			path, u.Hostname())
+	}
+	return validateHeaders(path, c)
+}
+
+// reservedHeaders are written by the wrapper itself.
+var reservedHeaders = map[string]bool{
+	"host": true, "content-length": true, "content-type": true,
+	"accept": true, "connection": true, "transfer-encoding": true,
+	"mcp-session-id": true, "mcp-protocol-version": true,
+}
+
+const headerTokenPunct = "!#$%&'*+-.^_`|~"
+
+func validHeaderName(n string) bool {
+	if n == "" {
+		return false
+	}
+	for _, r := range n {
+		switch {
+		case r >= '0' && r <= '9', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+		case strings.ContainsRune(headerTokenPunct, r):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateHeaders mirrors load_headers in wrapper/src/config.c. Error
+// messages name headers, never values.
+func validateHeaders(path string, c *Config) error {
+	seen := map[string]bool{}
+	for _, set := range []struct {
+		key      string
+		m        map[string]string
+		fromFile bool
+	}{{"headers", c.Headers, false}, {"headers_from_file", c.HeadersFromFile, true}} {
+		for name, v := range set.m {
+			if !validHeaderName(name) {
+				return fmt.Errorf("%s: %q: invalid header name", path, set.key)
+			}
+			lower := strings.ToLower(name)
+			if reservedHeaders[lower] {
+				return fmt.Errorf("%s: %q: header %s is set by mcpbridge and cannot be overridden", path, set.key, name)
+			}
+			if seen[lower] {
+				return fmt.Errorf("%s: header %s is configured more than once", path, name)
+			}
+			seen[lower] = true
+			if v == "" {
+				return fmt.Errorf("%s: %q: header %s must be a non-empty string", path, set.key, name)
+			}
+			if !set.fromFile {
+				for i := 0; i < len(v); i++ {
+					if v[i] < 0x20 || v[i] > 0x7e {
+						return fmt.Errorf("%s: %q: header %s has a byte outside printable ASCII", path, set.key, name)
+					}
+				}
+			}
+		}
 	}
 	return nil
 }
