@@ -148,12 +148,14 @@ CFG
         ERR=/dev/null
         ;;
     pipe)
-        # The subshell holds the read end only while the wrapper's
-        # stderr is opened, then the wrapper runs without it.
+        # A reader that opens the FIFO and leaves: the wrapper's open
+        # for writing succeeds, then no reader remains, so every write
+        # fails with EPIPE. (A subshell holding the FIFO open does not
+        # work: bash 3.2 keeps a saved copy of the fd across exec.)
         mkfifo "$DIR/$name.efifo"
-        ( exec 4<>"$DIR/$name.efifo"
-          MCPBRIDGE_SOCKET="$DIR/$name.sock" exec "$WRAPPER" -v connect \
-              "$DIR/$name.json" <"$FIFO" >"$OUT" 2>"$DIR/$name.efifo" 4>&- ) &
+        : <"$DIR/$name.efifo" &
+        MCPBRIDGE_SOCKET="$DIR/$name.sock" "$WRAPPER" -v connect \
+            "$DIR/$name.json" <"$FIFO" >"$OUT" 2>"$DIR/$name.efifo" &
         WRAPPER_PID=$!
         ERR=/dev/null
         ;;
