@@ -1263,6 +1263,33 @@ static char *build_extra_headers(struct http_self *h) {
     return out;
 }
 
+/* "id 7" / "id "abc"" / "no id" for the JSON-RPC message in `bytes`,
+ * for a log line. A string id is the agent's text: bytes outside
+ * printable ASCII are shown as '?' and a long one is cut. */
+static void describe_request_id(const void *bytes, size_t len,
+                                char *out, size_t cap) {
+    struct mcp_msg req = {0};
+    snprintf(out, cap, "no id");
+    if (bytes != NULL
+        && mcp_msg_parse((const char *)bytes, len, &req) == MCP_PARSE_OK) {
+        if (req.id.tag == MCP_ID_INT) {
+            snprintf(out, cap, "id %lld", (long long)req.id.v.i);
+        } else if (req.id.tag == MCP_ID_STRING && req.id.v.s != NULL) {
+            char shown[48];
+            size_t n = 0;
+            for (const char *p = req.id.v.s;
+                 *p != '\0' && n + 1 < sizeof(shown); p++) {
+                unsigned char ch = (unsigned char)*p;
+                shown[n++] = (ch >= 0x20 && ch <= 0x7e && ch != '"')
+                               ? (char)ch : '?';
+            }
+            shown[n] = '\0';
+            snprintf(out, cap, "id \"%s\"", shown);
+        }
+    }
+    mcp_msg_free(&req);
+}
+
 /* Build and write the POST request, then read and parse the
  * response. Queues any inbound MCP messages into h->queue and
  * captures the session id. Returns 0 on success, -1 on error. */
@@ -1465,16 +1492,20 @@ static int http_post_once(struct http_self *h,
      * call the backend has already carried out. Otherwise the request
      * failed, and nothing it queued is delivered: the error is the one
      * answer. */
-    if (rc != 0 && body.emitted > 0) {
+    int stream_failed = (rc != 0);
+    if (stream_failed && body.emitted > 0) {
         int saved = errno;
+        char idbuf[80];
+        describe_request_id(body_bytes, body_len, idbuf, sizeof(idbuf));
         if (msg_queue_has_response_to(&h->queue, mark, body_bytes, body_len)) {
-            log_warn("http: response stream failed after the answer "
-                     "arrived (%s); delivering the answer", strerror(saved));
+            log_warn("http: response stream for request %s failed after "
+                     "the answer arrived (%s); delivering the answer",
+                     idbuf, strerror(saved));
             rc = 0;
         } else {
-            log_warn("http: response stream failed before the answer "
-                     "arrived; discarding %d message(s) it delivered",
-                     body.emitted);
+            log_warn("http: response stream for request %s failed before "
+                     "the answer arrived; discarding %d message(s) it "
+                     "delivered", idbuf, body.emitted);
             msg_queue_truncate(&h->queue, mark);
             errno = saved;
         }
@@ -1496,13 +1527,17 @@ static int http_post_once(struct http_self *h,
      * uses as an event terminator. Flush it once. An event that
      * already ended on a blank line has data_len 0, so this does not
      * deliver it twice. Overflow is already EPROTO and is not flushed
-     * (🎯T53). */
-    if (rc == 0 && body.is_sse && body.sse.data_len > 0 && !body.sse.overflow) {
+     * (🎯T53).
+     *
+     * Only for a stream that ended cleanly. A stream that failed and
+     * is reported as success because its answer had arrived
+     * (stream_failed with rc 0) was cut at an arbitrary byte: its
+     * unfinished last event is not a message, and is dropped. */
+    if (rc == 0 && !stream_failed && body.is_sse && body.sse.data_len > 0
+        && !body.sse.overflow) {
         sse_to_queue(&body, body.sse.data, body.sse.data_len);
         body.sse.data_len = 0;
     }
-    int sse_pending = body.is_sse && body.sse.data_len > 0
-                   && !body.sse.overflow;
     if (body.is_sse) {
         sse_parser_free(&body.sse);
     }
@@ -1512,7 +1547,7 @@ static int http_post_once(struct http_self *h,
      * the usual shape) must not look like success. The id was
      * already counted, and nothing will ever decrement it.
      * Notifications are allowed to complete with an empty 202. */
-    if (rc == 0 && body.emitted == 0 && !sse_pending) {
+    if (rc == 0 && body.emitted == 0) {
         struct mcp_msg req = {0};
         int is_request = 0;
         if (body_bytes != NULL
@@ -1595,6 +1630,35 @@ static int http_pump(void *vself,
     return 0;
 }
 
+/* The errno a failed send reports, from the errno the failure raised.
+ *
+ * A POST opens its own connection, so no failure of one POST makes the
+ * transport unusable, and the caller must never treat one as the end
+ * of the session. The caller can only tell by errno, so every failure
+ * is reported as one of the six the caller handles (transport_http.h).
+ * Anything else, such as ECONNRESET or EPIPE from a peer that reset
+ * the connection, or EMFILE from socket(), becomes ECONNABORTED: this
+ * request failed, try the next one. ECONNRESET used to pass through,
+ * and the wrapper exited with the request unanswered. */
+static int http_send_errno(int raw) {
+    switch (raw) {
+    case ESTALE:
+    case ETIMEDOUT:
+    case EPROTO:
+    case ECONNABORTED:
+    case ECONNREFUSED:
+        return raw;
+    case EINTR:
+        /* Only as "shutdown was requested". */
+        return mcpbridge_shutdown_requested() ? EINTR : ECONNABORTED;
+    case EMSGSIZE:
+        /* Response headers past the cap: a malformed response. */
+        return EPROTO;
+    default:
+        return ECONNABORTED;
+    }
+}
+
 static int http_send(void *vself, const void *bytes, size_t n) {
     struct http_self *h = vself;
     if (!h->started) {
@@ -1609,7 +1673,16 @@ static int http_send(void *vself, const void *bytes, size_t n) {
     if (body_len > 0 && body[body_len-1] == '\n') {
         body_len--;
     }
-    return http_post_once(h, body, body_len);
+    int rc = http_post_once(h, body, body_len);
+    if (rc != 0) {
+        int raw = errno;
+        errno = http_send_errno(raw);
+        if (errno != raw) {
+            log_warn("http: request failed (%s); reporting it as a failed "
+                     "request (%s)", strerror(raw), strerror(errno));
+        }
+    }
+    return rc;
 }
 
 static void http_destroy(void *vself) {

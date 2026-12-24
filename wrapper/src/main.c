@@ -251,11 +251,13 @@ static int sink_send_child(void *ctx, const void *bytes, size_t n) {
     if (transport_send(c->transport, bytes, n) == 0) {
         return DISPATCH_SEND_OK;
     }
-    /* The HTTP transport surfaces upstream-session-loss as ESTALE.
-     * Any other failure is treated as fatal (the transport itself is
-     * unusable — e.g. the stdio child is gone, or the HTTP socket is
-     * persistently broken). The reload pathway recovers from the
-     * STALE case transparently; FATAL kills the wrapper. */
+    /* The HTTP transport fails a send with one of a fixed set of
+     * errnos (transport_http.h lists them; http_send enforces it), and
+     * every one of them is handled here without leaving the loop: a
+     * failed POST never makes that transport unusable, so it must
+     * never cost the agent its session. What falls through to FATAL
+     * below is the stdio transport reporting a dead child (EPIPE,
+     * EBADF) or a transport that was never started. */
     if (errno == ESTALE) {
         log_info("send_child: upstream session stale; "
                  "triggering self-reload");
@@ -282,7 +284,8 @@ static int sink_send_child(void *ctx, const void *bytes, size_t n) {
     }
     if (errno == EPROTO || errno == ECONNABORTED || errno == ECONNREFUSED) {
         /* A single upstream request failed: HTTP 5xx, a truncated or
-         * reset response body, malformed framing, or a refused
+         * reset response body (the transport reports a reset as
+         * ECONNABORTED), malformed framing, or a refused
          * connection to a restarting localhost backend. The HTTP
          * transport remains usable for the next request — and only the
          * HTTP transport produces these errnos; the stdio transport
@@ -413,6 +416,10 @@ static int drain_daemon(struct loop_ctx *c) {
                 log_warn("reload already in progress; ignoring new one");
             } else {
                 c->pending_reload_seq = ev.seq;
+                /* The backend itself changed: this reload announces
+                 * list_changed, even if it lands on a session
+                 * re-initialise dispatch already had under way. */
+                dispatch_note_external_reload(c->dispatch);
                 sink_emit_event(c, FSM_EV_RELOAD_REQUESTED);
             }
             daemon_event_free(&ev);

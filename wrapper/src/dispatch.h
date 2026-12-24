@@ -66,12 +66,10 @@ struct dispatch_sink {
     void (*send_upstream)(void *ctx, const void *bytes, size_t n);
     /* Write bytes to the current child transport. Returns one of the
      * DISPATCH_SEND_* codes. STALE means "the upstream rejected this
-     * request because its session id is no longer valid; please
-     * re-initialise and retry" — dispatch handles this by undoing
-     * the in-flight increment, requeuing the message bytes, and
-     * emitting RELOAD_REQUESTED so the existing reload pathway
-     * re-establishes the session and the queue drains automatically
-     * once RUNNING is restored. FATAL aborts the wrapper. */
+     * request because its session id is no longer valid, and I have
+     * dropped that id". dispatch re-initialises through the existing
+     * reload pathway, at most once per agent message; the rule is in
+     * dispatch.c under "Session recovery". FATAL aborts the wrapper. */
     int  (*send_child)(void *ctx, const void *bytes, size_t n);
     /* Raise an FSM event (e.g. INITIALIZE_OK, IN_FLIGHT_ZERO). */
     void (*emit_event)(void *ctx, enum fsm_event ev);
@@ -154,6 +152,13 @@ int dispatch_initialized(const struct dispatch *d);
 
 /* Whether an initialize request has been captured for replay. */
 int dispatch_has_cached_init(const struct dispatch *d);
+
+/* Tell dispatch that a reload was asked for from outside (the daemon:
+ * the backend itself was replaced). The handshake of the reload now in
+ * progress, or of the next one, then announces list_changed to the
+ * agent even if dispatch had started that reload on its own account to
+ * recover a session, which announces nothing. */
+void dispatch_note_external_reload(struct dispatch *d);
 
 /* Store the backend identity for inclusion in synthesised -32001 error
  * envelopes (🎯T10). Both pointers are borrowed — they must remain

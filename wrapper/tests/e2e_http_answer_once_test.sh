@@ -10,7 +10,7 @@
 #   wrapper used to re-initialise and re-send for ever: thousands of
 #   HTTP requests and list_changed notifications a second, and the
 #   request never answered. It must re-initialise once, replay once,
-#   then answer -32002.
+#   then answer -32002, and still serve the next request.
 #
 #   Subtest B (truncated stream) — the backend answers tools/call with
 #   an event stream that carries the result and is cut before its final
@@ -124,6 +124,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >&3
 if ! wait_for "$OUT" '"id":2'; then
     fail A "tools/list was never answered"
 fi
+# The session is gone after the second refusal. The next request must
+# be served on a new one. (A backend that wants a session id on every
+# request is covered in e2e_http_session_recovery_test.sh.)
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"prompts/list"}' >&3
+if ! wait_for "$OUT" '"id":3'; then
+    fail A "the request after the -32002 was never answered"
+fi
 # Hold: an unbounded loop made about two thousand requests in this
 # window.
 sleep 0.5
@@ -134,14 +141,20 @@ answers=$(grep -c '"id":2' "$OUT" || true)
 [ "$answers" = "1" ] || fail A "expected 1 answer for id=2, saw $answers"
 code=$(grep '"id":2' "$OUT" | jq -r '.error.code')
 [ "$code" = "-32002" ] || fail A "expected error.code=-32002, got $code"
-# initialize, initialized, tools/list; then the same three once more.
+answers=$(grep -c '"id":3' "$OUT" || true)
+[ "$answers" = "1" ] || fail A "expected 1 answer for id=3, saw $answers"
+grep '"id":3' "$OUT" | jq -e 'has("result")' >/dev/null \
+    || fail A "the request after the -32002 did not recover: $(grep '"id":3' "$OUT")"
+# initialize, initialized, tools/list; the same three once more; then a
+# third handshake and prompts/list.
 requests=$(grep -c 'request: method=' "$SRV_ERR" || true)
-[ "$requests" -le 10 ] || fail A "expected at most 10 HTTP requests, saw $requests"
+[ "$requests" = "9" ] || fail A "expected 9 HTTP requests, saw $requests"
 lists=$(grep -c 'request: method=tools/list' "$SRV_ERR" || true)
 [ "$lists" = "2" ] || fail A "expected tools/list sent twice (once replayed), saw $lists"
-# One re-initialise announces three list_changed notifications.
+# A refusal that survives a re-initialise is not a session loss, so
+# nothing is announced.
 notes=$(grep -c 'list_changed' "$OUT" || true)
-[ "$notes" -le 3 ] || fail A "expected at most 3 list_changed notifications, saw $notes"
+[ "$notes" = "0" ] || fail A "expected no list_changed notifications, saw $notes"
 echo "subtest A: ok ($requests HTTP requests, $notes notifications)" >&2
 
 # ========== Subtest B: a stream cut after the answer ==========

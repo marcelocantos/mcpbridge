@@ -33,6 +33,26 @@
 
 #include "transport.h"
 
+/* A failed send() sets errno to one of exactly these, and to nothing
+ * else once the transport is started:
+ *
+ *   ESTALE        the upstream refused the session id (a 4xx with a
+ *                 session in use); the id has been dropped.
+ *   ETIMEDOUT     the upstream was unreachable, or silent, past the
+ *                 call timeout.
+ *   EINTR         a shutdown signal arrived mid-request.
+ *   ECONNREFUSED  the connection was refused (no call timeout set).
+ *   EPROTO        the request cannot be made or the response is not
+ *                 usable: an unreadable header file, a non-2xx status,
+ *                 malformed or oversized framing, no JSON-RPC message.
+ *   ECONNABORTED  the connection failed in any other way: closed or
+ *                 reset before the response was complete, or a local
+ *                 socket error.
+ *
+ * None of them means the transport is broken: each POST opens its own
+ * connection, so the next send may succeed. Only EBADF, from a send on
+ * a transport that was never started, is outside this list. */
+
 /* Create an HTTP transport for the given URL. Must be of the form
  * `http://host[:port]/path` where host is localhost / 127.0.0.1 /
  * [::1]. Scheme, host, and port are rejected otherwise; errno is

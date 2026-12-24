@@ -177,6 +177,8 @@ test: $(TEST_BINS) $(BIN) $(TEST_HELPERS)
 	@./tests/e2e_http_refused_then_reload_test.sh
 	@echo "==> tests/e2e_http_answer_once_test.sh"
 	@./tests/e2e_http_answer_once_test.sh
+	@echo "==> tests/e2e_http_session_recovery_test.sh"
+	@./tests/e2e_http_session_recovery_test.sh
 	@echo "==> tests/e2e_daemon_outage_test.sh"
 	@./tests/e2e_daemon_outage_test.sh
 	@echo "==> tests/e2e_sigkill_reap_test.sh"

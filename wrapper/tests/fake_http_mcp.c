@@ -26,9 +26,23 @@
  *                answer HTTP 404 to every request for method M that
  *                carries a session id, whatever the id: a backend that
  *                accepts initialize and then never honours the session.
+ *   --stale-count N
+ *                with --stale-method, refuse only the first N such
+ *                requests, then answer normally: a backend that
+ *                recovers.
+ *   --require-session
+ *                answer HTTP 400 to any request but initialize that
+ *                carries no session id, as a session-keeping server
+ *                does.
  *   --truncate-method M
  *                answer method M with an event stream that delivers
  *                the result and is then cut before the final chunk.
+ *   --reset-method M
+ *                answer method M with the headers of an event stream
+ *                and then reset the connection (RST), with no result.
+ *   --reset-after-event
+ *                with --reset-method, send one progress notification
+ *                before the reset.
  *   -v           verbose (stderr).
  *
  * After `listen` succeeds, the bound port is printed to stdout so a
@@ -75,6 +89,19 @@ static char garbage_method[64] = "";
  * the request carries a session id, even the current one. The wrapper
  * must stop re-initialising after one replay. */
 static char stale_method[64] = "";
+
+/* With --stale-count N, only the first N are refused; -1 is no limit. */
+static int stale_remaining = -1;
+
+/* With --require-session, a request other than initialize that carries
+ * no session id is answered 400. */
+static int require_session = 0;
+
+/* When set (via --reset-method), that method gets event-stream headers
+ * and then a connection reset; with --reset-after-event, one progress
+ * notification first. */
+static char reset_method[64] = "";
+static int  reset_after_event = 0;
 
 /* When set (via --truncate-method), that method's event stream carries
  * the result and then ends without the terminating chunk. */
@@ -433,8 +460,43 @@ static void serve_one(int cfd) {
         return;
     }
 
+    if (require_session && strcmp(method, "initialize") != 0
+     && incoming_sid[0] == '\0') {
+        logv("response: 400 (no session id on %s)", method);
+        const char hdr[] = "HTTP/1.1 400 Bad Request\r\n"
+                           "Content-Length: 0\r\n"
+                           "Connection: close\r\n"
+                           "\r\n";
+        write_all(cfd, hdr, sizeof(hdr) - 1);
+        cJSON_Delete(parsed);
+        return;
+    }
+
+    if (reset_method[0] != '\0' && strcmp(method, reset_method) == 0) {
+        logv("response: %s (200 SSE, then reset)", method);
+        const char hdr[] =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: close\r\n"
+            "\r\n";
+        write_all(cfd, hdr, sizeof(hdr) - 1);
+        if (reset_after_event) {
+            write_sse_chunk(cfd, "{\"jsonrpc\":\"2.0\","
+                                 "\"method\":\"notifications/progress\"}");
+        }
+        /* Zero linger: the caller's close sends RST, not FIN. */
+        struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        cJSON_Delete(parsed);
+        return;
+    }
+
     if (stale_method[0] != '\0' && strcmp(method, stale_method) == 0
-     && incoming_sid[0] != '\0') {
+     && incoming_sid[0] != '\0' && stale_remaining != 0) {
+        if (stale_remaining > 0) {
+            stale_remaining--;
+        }
         logv("response: 404 (forced for method %s)", method);
         const char hdr[] = "HTTP/1.1 404 Not Found\r\n"
                            "Content-Length: 0\r\n"
@@ -535,6 +597,22 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--stale-method") == 0 && i + 1 < argc) {
             snprintf(stale_method, sizeof(stale_method), "%s", argv[++i]);
+            continue;
+        }
+        if (strcmp(argv[i], "--stale-count") == 0 && i + 1 < argc) {
+            stale_remaining = (int)strtol(argv[++i], NULL, 10);
+            continue;
+        }
+        if (strcmp(argv[i], "--require-session") == 0) {
+            require_session = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--reset-method") == 0 && i + 1 < argc) {
+            snprintf(reset_method, sizeof(reset_method), "%s", argv[++i]);
+            continue;
+        }
+        if (strcmp(argv[i], "--reset-after-event") == 0) {
+            reset_after_event = 1;
             continue;
         }
         if (strcmp(argv[i], "--truncate-method") == 0 && i + 1 < argc) {

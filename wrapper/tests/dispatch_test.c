@@ -7,6 +7,7 @@
 
 #include "../src/dispatch.h"
 #include "../src/fsm.h"
+#include "../src/log.h"
 #include "../src/mcp.h"
 
 #include <stdio.h>
@@ -684,6 +685,8 @@ static void test_stale_send_requeues_and_triggers_reload(void) {
     fsm_step(&f, FSM_EV_RELOAD_REQUESTED); /* RUNNING -> DRAINING */
     fsm_step(&f, FSM_EV_IN_FLIGHT_ZERO);   /* DRAINING -> SWAPPING */
     fsm_step(&f, FSM_EV_TRANSPORT_STARTED); /* SWAPPING -> STARTING */
+    CHECK(dispatch_replay_initialize(d) == 1, "handshake replayed");
+    dispatch_on_child(d, &init_resp);      /* the new session's answer */
     fsm_step(&f, FSM_EV_INITIALIZE_OK);    /* STARTING -> RUNNING */
     dispatch_on_state_change(d, f.state);
 
@@ -1107,82 +1110,497 @@ static void test_drained_request_is_tracked_and_answered(void) {
     dispatch_free(d);
 }
 
-/* A drained request that finds the session stale goes back on the
- * queue for the next reload, in order, and is not re-sent in a loop. */
-static void test_drain_stale_requeues_in_order(void) {
-    struct fsm f;
-    fsm_init(&f);
-    struct fake_sink_state st = {0};
-    struct dispatch_sink sink = sink_for(&st);
-    struct dispatch *d = dispatch_new(&f, &sink);
+/* ---------- Session recovery: a model of the whole loop ----------
+ *
+ * The tests above use a sink that records events without acting on
+ * them. Session recovery is a loop through the FSM, the swap, the
+ * backend and the agent, so these tests run all four: a sink that
+ * steps the real FSM the way main.c does, a swap that replays the
+ * handshake, a scripted backend, and an agent that answers every
+ * list_changed with the matching list request, as a real MCP client
+ * does. What they check is counted by the model, not read off logs. */
 
-    struct mcp_msg a = parse_or_die(
-        "{\"jsonrpc\":\"2.0\",\"id\":61,\"method\":\"tools/list\"}");
-    struct mcp_msg b = parse_or_die(
-        "{\"jsonrpc\":\"2.0\",\"id\":62,\"method\":\"prompts/list\"}");
-    dispatch_on_upstream(d, &a);
-    dispatch_on_upstream(d, &b);
-    mcp_msg_free(&a);
-    mcp_msg_free(&b);
+#define LIVE_UP_CAP   (256 * 1024)
+#define LIVE_MAX_IDS  4096
 
-    st.stale_returns_remaining = 1;
-    fsm_step(&f, FSM_EV_INITIALIZE_OK);
-    dispatch_on_state_change(d, FSM_RUNNING);
-    /* The fake sink records the reload request but does not step the
-     * FSM, so the second message is sent normally. */
-    CHECK(st.event_count == 1 && st.events[0] == FSM_EV_RELOAD_REQUESTED,
-          "the stale drain asks for a reload");
-    CHECK(st.up_len == 0, "a replay-safe request is not answered with an error");
-    CHECK(dispatch_in_flight(d) == 1, "only the request that was sent is in flight");
-    st.child_buf[st.child_len] = '\0';
-    CHECK(strstr(st.child_buf, "\"id\":62") != NULL && strstr(st.child_buf, "\"id\":61") == NULL,
-          "the stale request was not sent; the next one was");
+struct live {
+    struct fsm       f;
+    struct dispatch *d;
 
-    /* Next RUNNING: the requeued request goes out. */
-    dispatch_on_state_change(d, FSM_RUNNING);
-    st.child_buf[st.child_len] = '\0';
-    CHECK(strstr(st.child_buf, "\"id\":61") != NULL, "the requeued request is sent on the next drain");
-    CHECK(dispatch_in_flight(d) == 2, "both are now in flight");
-    dispatch_free(d);
+    /* Backend script. A method named here is refused as stale while
+     * its budget lasts (-1: always). */
+    const char *refuse_method;
+    int         refuse_budget;
+    /* Fuzz: refuse any request with this chance in 256, while
+     * refusals_left lasts. */
+    int         refuse_chance;
+    int         refusals_left;
+    unsigned    rng;
+    int         fail_initialize;   /* next N initializes fail (5xx) */
+
+    /* Backend state and counters. */
+    int  has_session;
+    int  initializes;        /* initialize requests accepted */
+    int  first_init_seen;
+    int  sends;              /* non-handshake messages received */
+    int  refusals;           /* of those, refused as stale */
+    int  sessionless_sends;  /* of those, sent with no session */
+    int  accepted_ids[LIVE_MAX_IDS];
+    int  accepted_count;
+    int  delivered;          /* accepted_ids answered so far */
+
+    /* Agent. */
+    int  reactive;
+    int  next_id;
+    int  agent_messages;     /* every message the agent sent */
+    int  list_changed;       /* list_changed notifications received */
+    int  answers[LIVE_MAX_IDS];   /* responses seen, by id */
+    int  errors[LIVE_MAX_IDS];    /* of those, errors */
+    char pending[64][160];        /* reactive messages to send */
+    int  pending_count;
+
+    char   up[LIVE_UP_CAP];
+    size_t up_len;
+    size_t up_seen;
+    int    events_swallowed;
+};
+
+static void live_send_upstream(void *ctx, const void *bytes, size_t n) {
+    struct live *l = ctx;
+    if (l->up_len + n <= LIVE_UP_CAP) {
+        memcpy(l->up + l->up_len, bytes, n);
+        l->up_len += n;
+    }
 }
 
-/* A backend that takes initialize and then rejects every request as
- * stale must not be reloaded without end. A request is replayed once;
- * its second stale send is answered -32002 with no further reload. A
- * notification in the same position is dropped. */
-static void test_stale_replay_is_bounded(void) {
-    struct fsm f;
-    fsm_to_running(&f);
-    struct fake_sink_state st = {0};
-    struct dispatch_sink sink = sink_for(&st);
-    struct dispatch *d = dispatch_new(&f, &sink);
+static unsigned live_rand(struct live *l) {
+    l->rng = l->rng * 1103515245u + 12345u;
+    return (l->rng >> 16) & 0xff;
+}
 
-    struct mcp_msg req = parse_or_die(
-        "{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"tools/list\"}");
-    struct mcp_msg note = parse_or_die(
-        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/roots/list_changed\"}");
-    st.stale_returns_remaining = 1000;
-    dispatch_on_upstream(d, &req);
-    dispatch_on_upstream(d, &note);
-    mcp_msg_free(&req);
-    mcp_msg_free(&note);
-    CHECK(st.event_count == 2, "each first stale send asks for one reload");
-    CHECK(st.up_len == 0, "nothing answered yet");
-
-    /* Every later drain is stale too. Far more drains than a bounded
-     * dispatcher can use. */
-    for (int i = 0; i < 20; i++) {
-        dispatch_on_state_change(d, FSM_RUNNING);
+static int live_send_child(void *ctx, const void *bytes, size_t n) {
+    struct live *l = ctx;
+    struct mcp_msg m = {0};
+    if (mcp_msg_parse(bytes, n > 0 ? n - 1 : 0, &m) != MCP_PARSE_OK) {
+        return DISPATCH_SEND_OK;
     }
-    CHECK(st.event_count == 2, "the replays ask for no further reload");
-    CHECK(count_up_lines(&st, "\"id\":81") == 1, "the request is answered exactly once");
-    st.up_buf[st.up_len] = '\0';
-    CHECK(strstr(st.up_buf, "-32002") != NULL, "with the recoverable error");
-    CHECK(st.stale_returns_remaining == 1000 - 4,
-          "each message was sent twice in all, then given up on");
-    CHECK(dispatch_in_flight(d) == 0, "nothing left in flight");
-    CHECK(st.child_len == 0, "nothing reached the backend");
-    dispatch_free(d);
+    int rc = DISPATCH_SEND_OK;
+    if (mcp_msg_is_request(&m, "initialize")) {
+        if (l->fail_initialize > 0) {
+            l->fail_initialize--;
+            rc = DISPATCH_SEND_UPSTREAM_ERROR;
+        } else {
+            l->has_session = 1;
+            l->initializes++;
+        }
+    } else if (mcp_msg_is_notification(&m, "notifications/initialized")) {
+        /* accepted */
+    } else {
+        l->sends++;
+        int refuse = 0;
+        if (l->refuse_method != NULL && m.method != NULL
+            && strcmp(m.method, l->refuse_method) == 0
+            && l->refuse_budget != 0) {
+            refuse = 1;
+            if (l->refuse_budget > 0) l->refuse_budget--;
+        }
+        if (!refuse && l->refusals_left > 0
+            && (int)live_rand(l) < l->refuse_chance) {
+            refuse = 1;
+            l->refusals_left--;
+        }
+        if (!l->has_session) {
+            /* What the wedge looked like: a request with no session id,
+             * which a real backend answers with a plain 400. */
+            l->sessionless_sends++;
+            rc = DISPATCH_SEND_UPSTREAM_ERROR;
+        } else if (refuse) {
+            l->refusals++;
+            l->has_session = 0;   /* the transport drops the id */
+            rc = DISPATCH_SEND_STALE;
+        } else if (m.kind == MCP_KIND_REQUEST && m.id.tag == MCP_ID_INT
+                   && l->accepted_count < LIVE_MAX_IDS) {
+            l->accepted_ids[l->accepted_count++] = (int)m.id.v.i;
+        }
+    }
+    mcp_msg_free(&m);
+    return rc;
+}
+
+/* What main.c's sink_emit_event does: step the FSM, tell dispatch. */
+static void live_emit_event(void *ctx, enum fsm_event ev) {
+    struct live *l = ctx;
+    enum fsm_state old = l->f.state;
+    enum fsm_state now = fsm_step(&l->f, ev);
+    if (now != old) {
+        dispatch_on_state_change(l->d, now);
+    } else {
+        l->events_swallowed++;
+    }
+}
+
+static void live_agent_send(struct live *l, const char *json) {
+    struct mcp_msg m = parse_or_die(json);
+    l->agent_messages++;
+    dispatch_on_upstream(l->d, &m);
+    mcp_msg_free(&m);
+}
+
+/* The agent sends a request for `method` with a fresh id; returns it. */
+static int live_request(struct live *l, const char *method) {
+    char json[160];
+    int id = l->next_id++;
+    snprintf(json, sizeof(json),
+             "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\"}", id, method);
+    live_agent_send(l, json);
+    return id;
+}
+
+/* What main.c's perform_swap does. */
+static void live_swap(struct live *l) {
+    dispatch_settle_in_flight(l->d, NULL);
+    l->has_session = 0;                      /* transport_stop/start */
+    live_emit_event(l, FSM_EV_TRANSPORT_STARTED);
+    int rc = dispatch_replay_initialize(l->d);
+    if (rc < 0) {
+        live_emit_event(l, FSM_EV_INITIALIZE_OK);
+        return;
+    }
+    struct mcp_msg resp = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    dispatch_on_child(l->d, &resp);
+    mcp_msg_free(&resp);
+}
+
+/* The agent reads what the wrapper wrote: count answers, and queue a
+ * list request for each list_changed when reactive. */
+static void live_agent_read(struct live *l) {
+    while (l->up_seen < l->up_len) {
+        char *nl = memchr(l->up + l->up_seen, '\n', l->up_len - l->up_seen);
+        if (nl == NULL) {
+            break;
+        }
+        size_t len = (size_t)(nl - (l->up + l->up_seen));
+        struct mcp_msg m = {0};
+        if (mcp_msg_parse(l->up + l->up_seen, len, &m) == MCP_PARSE_OK) {
+            if (m.kind == MCP_KIND_RESPONSE && m.id.tag == MCP_ID_INT
+                && m.id.v.i >= 0 && m.id.v.i < LIVE_MAX_IDS) {
+                l->answers[m.id.v.i]++;
+                if (m.is_error) l->errors[m.id.v.i]++;
+            } else if (m.kind == MCP_KIND_NOTIFICATION && m.method != NULL
+                       && strstr(m.method, "/list_changed") != NULL) {
+                l->list_changed++;
+                char kind[32] = "";
+                sscanf(m.method, "notifications/%31[^/]", kind);
+                if (l->reactive && l->pending_count < 64) {
+                    snprintf(l->pending[l->pending_count++],
+                             sizeof(l->pending[0]), "%s/list", kind);
+                }
+            }
+        }
+        mcp_msg_free(&m);
+        l->up_seen += len + 1;
+    }
+}
+
+/* Run until nothing is left to do. Returns 0 if it did not settle
+ * within `max_steps`: a loop. */
+static int live_settle(struct live *l, int max_steps) {
+    for (int step = 0; step < max_steps; step++) {
+        int busy = 0;
+        if (l->f.state == FSM_SWAPPING) {
+            live_swap(l);
+            busy = 1;
+        }
+        while (l->delivered < l->accepted_count) {
+            char json[96];
+            snprintf(json, sizeof(json),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{}}",
+                     l->accepted_ids[l->delivered++]);
+            struct mcp_msg resp = parse_or_die(json);
+            dispatch_on_child(l->d, &resp);
+            mcp_msg_free(&resp);
+            busy = 1;
+        }
+        live_agent_read(l);
+        if (l->pending_count > 0) {
+            char methods[64][160];
+            int n = l->pending_count;
+            memcpy(methods, l->pending, sizeof(methods));
+            l->pending_count = 0;
+            for (int i = 0; i < n; i++) {
+                live_request(l, methods[i]);
+            }
+            busy = 1;
+        }
+        if (!busy) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static struct live *live_new(int reactive) {
+    struct live *l = calloc(1, sizeof(*l));
+    l->reactive = reactive;
+    l->next_id  = 2;
+    l->rng      = 1;
+    fsm_init(&l->f);
+    struct dispatch_sink sink = {
+        .send_upstream = live_send_upstream,
+        .send_child    = live_send_child,
+        .emit_event    = live_emit_event,
+        .ctx           = l,
+    };
+    l->d = dispatch_new(&l->f, &sink);
+    /* The first handshake, as the agent drives it. */
+    live_agent_send(l,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}");
+    struct mcp_msg resp = parse_or_die(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
+    dispatch_on_child(l->d, &resp);
+    mcp_msg_free(&resp);
+    live_agent_send(l,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    live_agent_read(l);
+    l->agent_messages = 0;
+    return l;
+}
+
+static void live_free(struct live *l) {
+    dispatch_free(l->d);
+    free(l);
+}
+
+/* The invariants, checked after every scenario. `what` names it. */
+static void live_check_invariants(struct live *l, const char *what) {
+    char msg[200];
+    int reinits = l->initializes - 1;
+    snprintf(msg, sizeof(msg), "%s: at most one re-initialise per agent "
+             "message (%d for %d)", what, reinits, l->agent_messages);
+    CHECK(reinits <= l->agent_messages, msg);
+    snprintf(msg, sizeof(msg), "%s: a message is sent at most twice "
+             "(%d sends for %d)", what, l->sends, l->agent_messages);
+    CHECK(l->sends <= 2 * l->agent_messages, msg);
+    snprintf(msg, sizeof(msg), "%s: nothing is sent without a session "
+             "(%d)", what, l->sessionless_sends);
+    CHECK(l->sessionless_sends == 0, msg);
+    snprintf(msg, sizeof(msg), "%s: at most one announcement per stale "
+             "refusal (%d list_changed, %d refusals)", what,
+             l->list_changed, l->refusals);
+    CHECK(l->list_changed <= 3 * l->refusals, msg);
+    int bad = 0;
+    for (int id = 2; id < l->next_id; id++) {
+        if (l->answers[id] != 1) bad++;
+    }
+    snprintf(msg, sizeof(msg), "%s: every request is answered exactly "
+             "once (%d of %d are not)", what, bad, l->next_id - 2);
+    CHECK(bad == 0, msg);
+    CHECK(dispatch_in_flight(l->d) == 0, "nothing left in flight");
+    CHECK(l->f.state == FSM_RUNNING, "the wrapper is RUNNING, not failed");
+}
+
+/* A backend that refuses one method as stale whatever the session,
+ * against an agent that answers every list_changed. The old rule
+ * (announce on every re-initialise) never ends here: tools/list is
+ * refused, re-initialise, announce, the agent asks for the lists, and
+ * tools/list is refused again. Interleaving a method that does work
+ * (prompts/list) is what kept "only if the last session had answered"
+ * looping too, so the agent sends those. */
+static void test_recovery_always_refused_never_loops(void) {
+    struct live *l = live_new(1 /* reactive */);
+    l->refuse_method = "tools/list";
+    l->refuse_budget = -1;
+    int ids[12];
+    for (int round = 0; round < 4; round++) {
+        ids[round * 3]     = live_request(l, "prompts/list");
+        ids[round * 3 + 1] = live_request(l, "tools/list");
+        ids[round * 3 + 2] = live_request(l, "resources/list");
+        CHECK(live_settle(l, 1000), "always refused: settles (no loop)");
+    }
+    live_check_invariants(l, "always refused");
+    CHECK(l->list_changed == 0,
+          "a refusal that survives a re-initialise announces nothing");
+    for (int round = 0; round < 4; round++) {
+        CHECK(l->errors[ids[round * 3]] == 0
+              && l->errors[ids[round * 3 + 2]] == 0,
+              "the methods the backend accepts are answered for real");
+        CHECK(l->errors[ids[round * 3 + 1]] == 1,
+              "the refused method is answered with an error");
+    }
+    CHECK(l->next_id - 2 == 12, "the agent was provoked into no extra request");
+    live_free(l);
+}
+
+/* A real session loss: refused once, accepted on the new session. One
+ * re-initialise, one announcement, and the reactive agent's three list
+ * requests end it. */
+static void test_recovery_real_loss_announces_once(void) {
+    struct live *l = live_new(1);
+    l->refuse_method = "tools/list";
+    l->refuse_budget = 1;
+    int id = live_request(l, "tools/list");
+    CHECK(live_settle(l, 1000), "real loss: settles");
+    live_check_invariants(l, "real loss");
+    CHECK(l->initializes == 2, "one re-initialise");
+    CHECK(l->errors[id] == 0, "the replayed request gets its real answer");
+    CHECK(l->list_changed == 3, "one announcement: three list_changed");
+    CHECK(l->next_id - 2 == 4, "and the agent's three list requests");
+    live_free(l);
+}
+
+/* Refused, re-initialised, refused again, then healthy: the wedge. The
+ * first request ends with an error and there is no session; the next
+ * request must get one before it is sent, and succeed. */
+static void test_recovery_after_second_refusal(void) {
+    struct live *l = live_new(1);
+    l->refuse_method = "tools/list";
+    l->refuse_budget = 2;
+    int first = live_request(l, "tools/list");
+    CHECK(live_settle(l, 1000), "flap: settles");
+    CHECK(l->errors[first] == 1, "the twice-refused request is an error");
+    CHECK(l->initializes == 2, "one re-initialise for it, not two");
+    int later[4];
+    for (int i = 0; i < 4; i++) {
+        later[i] = live_request(l, i % 2 ? "tools/call" : "tools/list");
+        CHECK(live_settle(l, 1000), "flap: settles");
+    }
+    live_check_invariants(l, "flap");
+    for (int i = 0; i < 4; i++) {
+        CHECK(l->errors[later[i]] == 0, "every later request succeeds");
+    }
+    CHECK(l->initializes == 3, "the next request re-initialised once more");
+    CHECK(l->list_changed == 0, "nothing announced: the refusal was not a session loss");
+    live_free(l);
+}
+
+/* A side-effecting call is never replayed. Refused as stale it is
+ * answered with an error and the session is re-made at once; the
+ * agent's retry is then accepted, and that is when the change is
+ * announced. A backend that refuses every call announces nothing. */
+static void test_recovery_side_effecting_call(void) {
+    struct live *l = live_new(1);
+    l->refuse_method = "tools/call";
+    l->refuse_budget = 1;
+    int call = live_request(l, "tools/call");
+    CHECK(live_settle(l, 1000), "call: settles");
+    CHECK(l->errors[call] == 1, "the refused call is an error, not replayed");
+    CHECK(l->sends == 1, "it reached the backend once");
+    CHECK(l->initializes == 2, "the session is re-made without waiting");
+    CHECK(l->list_changed == 0, "nothing announced yet");
+    int retry = live_request(l, "tools/call");
+    CHECK(live_settle(l, 1000), "call: settles");
+    CHECK(l->errors[retry] == 0, "the retry succeeds");
+    CHECK(l->list_changed == 3, "its acceptance is announced once");
+    live_check_invariants(l, "call");
+    live_free(l);
+
+    l = live_new(1);
+    l->refuse_method = "tools/call";
+    l->refuse_budget = -1;
+    for (int i = 0; i < 6; i++) {
+        live_request(l, "tools/call");
+        live_request(l, "ping");
+        CHECK(live_settle(l, 1000), "call always refused: settles");
+    }
+    live_check_invariants(l, "call always refused");
+    CHECK(l->list_changed == 0, "call always refused: nothing announced");
+    live_free(l);
+}
+
+/* The handshake of a re-initialise fails (backend down). The waiting
+ * request is answered, the wrapper stays up with no session, and the
+ * next request re-initialises. It used to be sent with no session. */
+static void test_recovery_after_failed_reinit(void) {
+    struct live *l = live_new(0);
+    l->refuse_method   = "tools/list";
+    l->refuse_budget   = 1;
+    l->fail_initialize = 1;
+    int first = live_request(l, "tools/list");
+    CHECK(live_settle(l, 1000), "failed reinit: settles");
+    CHECK(l->answers[first] == 1 && l->errors[first] == 1,
+          "the request waiting on the failed handshake is answered");
+    int next = live_request(l, "tools/call");
+    CHECK(live_settle(l, 1000), "failed reinit: settles");
+    CHECK(l->errors[next] == 0, "the next request succeeds");
+    live_check_invariants(l, "failed reinit");
+    live_free(l);
+}
+
+/* Several requests arrive while the session is being re-made, and the
+ * backend refuses every tools/list. Each is answered once, in order,
+ * and each buys at most one re-initialise. */
+static void test_recovery_burst_is_bounded(void) {
+    struct live *l = live_new(1);
+    l->refuse_method = "tools/list";
+    l->refuse_budget = -1;
+    for (int i = 0; i < 20; i++) {
+        live_request(l, "tools/list");
+    }
+    CHECK(live_settle(l, 1000), "burst: settles");
+    live_check_invariants(l, "burst");
+    CHECK(l->initializes - 1 <= 20, "at most one re-initialise each");
+    CHECK(l->list_changed == 0, "burst: nothing announced");
+    live_free(l);
+}
+
+/* A reload asked for from outside announces, as it always has, even
+ * when it lands on a session re-initialise already under way. */
+static void test_external_reload_still_announces(void) {
+    struct live *l = live_new(0);
+    live_emit_event(l, FSM_EV_RELOAD_REQUESTED);
+    CHECK(live_settle(l, 1000), "external reload: settles");
+    CHECK(l->list_changed == 3, "a daemon reload announces list_changed");
+
+    l->refuse_method = "tools/call";
+    l->refuse_budget = 1;
+    live_request(l, "tools/call");          /* starts a self re-init */
+    CHECK(l->f.state == FSM_SWAPPING, "a session re-initialise is under way");
+    dispatch_note_external_reload(l->d);    /* the daemon's reload lands */
+    live_emit_event(l, FSM_EV_RELOAD_REQUESTED);
+    CHECK(live_settle(l, 1000), "external reload: settles");
+    CHECK(l->list_changed == 6, "it announces through the cycle in progress");
+    live_free(l);
+}
+
+/* Any backend, any mix of requests: the invariants hold. The backend
+ * refuses at random, for a bounded number of refusals so every run
+ * ends; the agent is reactive. 300 seeds. */
+static void test_recovery_invariants_hold_under_random_refusals(void) {
+    static const char *const methods[] = {
+        "tools/list", "prompts/list", "resources/list", "tools/call",
+        "ping", "resources/read",
+    };
+    /* Tens of thousands of routine log lines otherwise. */
+    log_set_level(LOG_ERROR);
+    for (unsigned seed = 1; seed <= 300; seed++) {
+        struct live *l = live_new(1);
+        l->rng           = seed;
+        l->refuse_chance = 32 + (int)(seed % 7) * 32;   /* 1/8 .. 7/8 */
+        l->refusals_left = 40;
+        if (seed % 3 == 0) {
+            l->refuse_method = methods[seed % 4];
+            l->refuse_budget = -1;
+        }
+        int settled = 1;
+        for (int i = 0; i < 30 && settled; i++) {
+            int burst = 1 + (int)(live_rand(l) % 3);
+            for (int j = 0; j < burst; j++) {
+                live_request(l, methods[live_rand(l) % 6]);
+            }
+            settled = live_settle(l, 5000);
+        }
+        char what[32];
+        snprintf(what, sizeof(what), "seed %u", seed);
+        CHECK(settled, what);
+        CHECK(l->next_id < LIVE_MAX_IDS, "ids fit the model");
+        live_check_invariants(l, what);
+        live_free(l);
+        if (fail_count > 0) {
+            break;
+        }
+    }
+    log_set_level(LOG_INFO);
 }
 
 /* A response that matches no outstanding request must not shrink the
@@ -1256,8 +1674,14 @@ int main(void) {
     test_initialize_id_is_not_settled_again();
     test_failed_send_is_answered_exactly_once();
     test_drained_request_is_tracked_and_answered();
-    test_drain_stale_requeues_in_order();
-    test_stale_replay_is_bounded();
+    test_recovery_always_refused_never_loops();
+    test_recovery_real_loss_announces_once();
+    test_recovery_after_second_refusal();
+    test_recovery_side_effecting_call();
+    test_recovery_after_failed_reinit();
+    test_recovery_burst_is_bounded();
+    test_external_reload_still_announces();
+    test_recovery_invariants_hold_under_random_refusals();
     test_unmatched_response_does_not_change_in_flight();
 
     if (fail_count > 0) {

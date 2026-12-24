@@ -232,7 +232,18 @@ and nothing else the stream carried.
 A request the upstream rejects as a lost session is replayed once,
 after one re-initialise, and only when its method is read-only. If the
 upstream rejects it again, the agent gets a `-32002` error and the
-wrapper does not re-initialise again for that request.
+wrapper does not re-initialise again for that request. The session is
+then gone, so the next request from the agent re-initialises first and
+is sent once on the new session. Each request from the agent causes at
+most one re-initialise.
+
+After a re-initialise of this kind the agent is sent the three
+`list_changed` notifications only when the new session accepts a method
+the old one refused. An upstream that refuses a request on every
+session causes no notification, however often the agent asks.
+
+A connection the upstream resets while its response is being read
+fails that request with a `-32003` error; the wrapper stays up.
 
 ## Example configs
 

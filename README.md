@@ -123,10 +123,14 @@ There are two restart paths, both invisible to the agent:
   error (`code: -32002`, retryable) rather than a silent re-issue.
 
 Both paths emit `notifications/tools/list_changed`,
-`prompts/list_changed`, and `resources/list_changed` to the agent
-after the re-handshake, so the agent re-fetches its tool / prompt /
-resource registry against the (possibly upgraded) upstream — no
-client restart needed.
+`prompts/list_changed`, and `resources/list_changed` to the agent, so
+the agent re-fetches its tool / prompt / resource registry against the
+(possibly upgraded) upstream — no client restart needed. A
+daemon-driven reload emits them after the re-handshake. A self-reload
+emits them once the new session accepts a method the old one refused
+(the replayed read, or the agent's retry of a refused call): a request
+the upstream refuses on every session is not a restart, and announces
+nothing.
 
 - **Outage tolerance (URL backends).** While there's no in-flight
   tool call, the wrapper is silent — it doesn't poll the upstream

@@ -1187,6 +1187,10 @@ static void test_empty_202_fails_the_request(void) {
     transport_destroy(t);
 }
 
+/* When set, the fixed-response peer resets the connection after its
+ * response instead of closing it. */
+static int fixed_response_reset = 0;
+
 /* Speak one fixed HTTP response, then exit. */
 static int start_fixed_response(const char *resp) {
     int pipefd[2];
@@ -1229,9 +1233,35 @@ static int start_fixed_response(const char *resp) {
         if (c < 0) {
             _exit(15);
         }
-        char buf[4096];
-        (void)read(c, buf, sizeof(buf));
+        /* Read the whole request first. The client writes the header
+         * and the body separately; answering and closing after one
+         * read could leave the body unread, and a close with unread
+         * data resets the connection. Whether that happened depended
+         * on timing, and so did the tests built on this peer. */
+        char buf[8192];
+        size_t have = 0;
+        size_t want = 0;   /* header + body length, once known */
+        while (have + 1 < sizeof(buf) && (want == 0 || have < want)) {
+            ssize_t r = read(c, buf + have, sizeof(buf) - 1 - have);
+            if (r <= 0) {
+                break;
+            }
+            have += (size_t)r;
+            buf[have] = '\0';
+            const char *end = strstr(buf, "\r\n\r\n");
+            if (want == 0 && end != NULL) {
+                const char *cl = strstr(buf, "Content-Length:");
+                long body = (cl != NULL && cl < end)
+                          ? strtol(cl + 15, NULL, 10) : 0;
+                want = (size_t)(end + 4 - buf) + (size_t)(body > 0 ? body : 0);
+            }
+        }
         (void)write(c, resp, strlen(resp));
+        if (fixed_response_reset) {
+            /* Zero linger: close sends RST, not FIN. */
+            struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+            setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        }
         close(c);
         close(srv);
         _exit(0);
@@ -1381,6 +1411,128 @@ static void test_truncated_stream_has_one_outcome(void) {
         }
         transport_destroy(t);
     }
+}
+
+/* One POST against a peer that speaks `resp` and then closes (or
+ * resets, when `reset`). Returns the send's result; *err is its errno
+ * and *got what the pump then delivered. */
+static int post_to_fixed_response(const char *resp, int reset,
+                                  int *err, struct one_msg *got) {
+    fixed_response_reset = reset;
+    int port = start_fixed_response(resp);
+    fixed_response_reset = 0;
+    CHECK(port > 0, "fixed-response peer started");
+    if (port <= 0) {
+        *err = 0;
+        return -2;
+    }
+    char url[64];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/mcp", port);
+    struct transport *t = transport_http_new(url);
+    transport_http_set_call_timeout(t, 2000);
+    CHECK(transport_start(t) == 0, "start");
+    const char call[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"}\n";
+    errno = 0;
+    int rc = transport_send(t, call, sizeof(call) - 1);
+    *err = errno;
+    transport_pump(t, capture_one, got);
+    transport_destroy(t);
+    return rc;
+}
+
+#define SSE_CHUNKED_HEAD \
+    "HTTP/1.1 200 OK\r\n" \
+    "Content-Type: text/event-stream\r\n" \
+    "Transfer-Encoding: chunked\r\n" \
+    "Connection: close\r\n" \
+    "\r\n"
+
+/* A connection reset while the response is being read is a failed
+ * request, reported with the errno the caller answers and survives
+ * (ECONNABORTED). ECONNRESET used to pass through: main.c did not know
+ * it, and the wrapper exited with the request unanswered. Whether the
+ * reset is seen on the header read, the body read, or after an event,
+ * the outcome is the same, so this does not depend on timing. */
+static void test_reset_is_a_failed_request(void) {
+    const char progress[] =
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+    char after_event[256];
+    snprintf(after_event, sizeof(after_event),
+             SSE_CHUNKED_HEAD "%zx\r\n%s\r\n", strlen(progress), progress);
+    const char *const responses[] = {
+        /* Reset straight after the headers. */
+        SSE_CHUNKED_HEAD,
+        /* Reset after one event that is not the answer. */
+        after_event,
+        /* Reset part-way through a Content-Length body. */
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 500\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "{\"jsonrpc\":\"2.0\",",
+        /* Reset before any response at all. */
+        "",
+    };
+    for (size_t i = 0; i < sizeof(responses) / sizeof(responses[0]); i++) {
+        int err = 0;
+        struct one_msg got = {0};
+        int rc = post_to_fixed_response(responses[i], 1, &err, &got);
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "reset case %zu: the send fails with ECONNABORTED (got %s)",
+                 i, strerror(err));
+        CHECK(rc == -1 && err == ECONNABORTED, msg);
+        CHECK(got.count == 0, "and nothing is delivered");
+    }
+}
+
+/* Every failure of a started transport's send reports one of the six
+ * errnos transport_http.h lists. Response headers past the cap used to
+ * surface as EMSGSIZE, which the caller treated as fatal. */
+static void test_oversized_headers_are_a_failed_request(void) {
+    static char resp[6000];
+    int n = snprintf(resp, sizeof(resp), "HTTP/1.1 200 OK\r\nX-Pad: ");
+    memset(resp + n, 'a', 5000);
+    snprintf(resp + n + 5000, sizeof(resp) - (size_t)n - 5000,
+             "\r\nContent-Length: 0\r\n\r\n");
+    int err = 0;
+    struct one_msg got = {0};
+    int rc = post_to_fixed_response(resp, 0, &err, &got);
+    CHECK(rc == -1 && err == EPROTO,
+          "response headers past the cap fail the request with EPROTO");
+    CHECK(got.count == 0, "and nothing is delivered");
+}
+
+/* A stream that fails after its answer arrived is reported as success
+ * so the answer is delivered. Its last event, cut before the blank
+ * line that ends it, is not a message: it must not be flushed the way
+ * a cleanly ended stream's last event is. It used to be, and the agent
+ * got a second message from a stream that had failed. */
+static void test_failed_stream_drops_its_unfinished_event(void) {
+    const char events[] =
+        "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"x\":\"REAL\"}}\n\n"
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cut\"}\n";
+    char resp[512];
+    int n = snprintf(resp, sizeof(resp),
+                     SSE_CHUNKED_HEAD "%zx\r\n%s\r\n",  /* no 0-chunk */
+                     strlen(events), events);
+    CHECK(n > 0 && (size_t)n < sizeof(resp), "response fits");
+    /* The peer closes cleanly (a reset may discard bytes it has not
+     * yet sent, which would make this depend on timing). */
+    int err = 0;
+    struct one_msg got = {0};
+    int rc = post_to_fixed_response(resp, 0, &err, &got);
+    CHECK(rc == 0, "the answer arrived: the send succeeds");
+    CHECK(got.count == 1,
+          "only the answer is delivered, not the unfinished event");
+    int real = 0;
+    if (got.len < sizeof(got.buf)) {
+        got.buf[got.len] = '\0';
+        real = strstr(got.buf, "REAL") != NULL;
+    }
+    CHECK(real, "and it is the real result");
 }
 
 /* True when hdr[0, hdr_end) has an MCP-Session-Id whose value is
@@ -2367,6 +2519,9 @@ int main(void) {
     test_empty_202_fails_the_request();
     test_sse_event_flushed_at_eof();
     test_truncated_stream_has_one_outcome();
+    test_reset_is_a_failed_request();
+    test_oversized_headers_are_a_failed_request();
+    test_failed_stream_drops_its_unfinished_event();
     test_long_session_id_is_not_truncated();
     test_session_id_is_not_logged();
     test_session_id_outside_visible_ascii_is_rejected();

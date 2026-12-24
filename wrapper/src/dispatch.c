@@ -21,16 +21,50 @@ struct queued_msg {
     struct queued_msg *next;
     char              *bytes;  /* owned; raw message body, no newline */
     size_t             len;
-    int                stale_sends;  /* sends the backend refused as stale */
+    int                reinit_spent; /* 1 once a re-initialise was run for
+                                        this message (see below) */
 };
 
-/* The one bound on retries. A message is put back on the queue after a
- * send only by the STALE branch of route_upstream, and only while its
- * count of stale sends is below this. So one message costs at most
- * this many reloads, whatever the backend answers: a backend that
- * accepts initialize and then rejects every request as stale used to
- * be re-initialised and re-sent to without end. */
-#define MAX_STALE_REPLAYS 1
+/* Session recovery: the whole rule.
+ *
+ * An HTTP backend can refuse a request because it no longer knows the
+ * session (DISPATCH_SEND_STALE). The transport has then dropped the
+ * session id, and only a fresh initialize gets a new one.
+ *
+ *   1. Each message from the agent buys at most one re-initialise.
+ *      reinit_for() is the only place a session re-initialise is asked
+ *      for. It runs only for a message whose reinit_spent is 0, and
+ *      marks the message spent as it queues it. Nothing ever clears the
+ *      mark. So the number of re-initialises is at most the number of
+ *      messages the agent sent, whatever the backend answers.
+ *
+ *   2. A message is sent at most twice: once fresh and, if that send
+ *      was refused as stale and the method is safe to replay, once more
+ *      after its re-initialise. A spent message that is refused again
+ *      is answered with an error and nothing more is done for it.
+ *
+ *   3. While there is no session (session_lost), nothing is sent
+ *      without one. The next message from the agent spends its
+ *      re-initialise first, then is sent once. (A message used to be
+ *      sent with no session id; a backend that answers that with a
+ *      plain 4xx was never re-initialised again, and every later
+ *      request failed until the agent restarted the wrapper.)
+ *
+ *   4. A re-initialise started here announces nothing by itself. The
+ *      agent is told its lists may have changed (list_changed) only
+ *      when a method the backend refused as stale is later accepted:
+ *      that is the evidence the backend really did lose the session,
+ *      and not that it refuses that request whatever the session. A
+ *      refusal that survives a re-initialise withdraws the claim. So
+ *      the wrapper announces at most once per such change of mind by
+ *      the backend, and never for a backend that answers a request the
+ *      same way every time. This is what stops a loop through the
+ *      agent: a client answers each list_changed with list requests,
+ *      and against a backend that always refuses one of those, an
+ *      announcement per re-initialise never ends.
+ *
+ * A reload the daemon asks for is a different thing (the backend
+ * binary changed) and always announces. */
 
 /* One request forwarded to the child and not yet answered. We keep
  * the id, not just a count, because a backend that goes away owes the
@@ -56,6 +90,18 @@ struct dispatch {
     int replay_pending;     /* 1 while we're waiting for the response to
                                a replayed initialize request — that
                                response is consumed, not forwarded */
+
+    /* Session recovery state (see "Session recovery" above). */
+    int   session_lost;     /* 1 while the backend has no session: set by
+                               a stale send or a failed re-initialise,
+                               cleared when a replayed initialize is
+                               accepted */
+    int   self_reinit;      /* 1 while the reload in progress was started
+                               by reinit_for, so its handshake announces
+                               nothing */
+    char *refused_method;   /* owned; a method refused as stale and not
+                               yet seen accepted or refused again on a
+                               fresh session. NULL when there is none */
 
     /* Cached handshake messages, owned. Captured on first sighting
      * from upstream; replayed verbatim to a new child after a swap. */
@@ -102,13 +148,13 @@ static int send_raw_with_newline(const struct dispatch_sink *sink,
 }
 
 static void enqueue(struct dispatch *d, const void *bytes, size_t n,
-                    int stale_sends) {
+                    int reinit_spent) {
     struct queued_msg *q = xmalloc(sizeof(*q));
     q->next  = NULL;
     q->bytes = xmalloc(n);
     memcpy(q->bytes, bytes, n);
     q->len   = n;
-    q->stale_sends = stale_sends;
+    q->reinit_spent = reinit_spent;
     if (d->queue_tail == NULL) {
         d->queue_head = q;
     } else {
@@ -240,6 +286,7 @@ void dispatch_free(struct dispatch *d) {
     inflight_clear(d);
     free(d->cached_init_req);
     free(d->cached_initialized_notif);
+    free(d->refused_method);
     free(d);
 }
 
@@ -253,6 +300,12 @@ int dispatch_initialized(const struct dispatch *d) {
 
 int dispatch_has_cached_init(const struct dispatch *d) {
     return (d == NULL) ? 0 : (d->cached_init_req != NULL);
+}
+
+void dispatch_note_external_reload(struct dispatch *d) {
+    if (d != NULL) {
+        d->self_reinit = 0;
+    }
 }
 
 void dispatch_set_backend_id(struct dispatch *d,
@@ -340,6 +393,60 @@ static void capture_raw(char **dst, size_t *dst_len,
     *dst_len = n;
 }
 
+/* Send a list_changed notification of the given kind to upstream.
+ * Silently no-ops on allocation failure or an unknown kind — the agent
+ * will still see correct output on its next explicit fetch; the
+ * notification is a best-effort prompt, not a correctness
+ * requirement. */
+static void emit_list_changed_upstream(struct dispatch *d, const char *kind) {
+    size_t len = 0;
+    char *buf = mcp_build_list_changed(kind, &len);
+    if (buf == NULL) {
+        return;
+    }
+    d->sink.send_upstream(d->sink.ctx, buf, len);
+    free(buf);
+}
+
+/* Tell the agent every list may have changed. The new backend may
+ * expose a different tools / prompts / resources surface than the one
+ * the agent saw; MCP has a notification for each, and the agent reacts
+ * by re-fetching, which is cheap and saves the wrapper keeping its own
+ * view to diff. Changes to capabilities or protocolVersion have no MCP
+ * notification to carry them and are documented as unsupported across
+ * a reload — see STABILITY.md. */
+static void announce_lists_changed(struct dispatch *d) {
+    emit_list_changed_upstream(d, "tools");
+    emit_list_changed_upstream(d, "prompts");
+    emit_list_changed_upstream(d, "resources");
+}
+
+/* ---------- Session recovery ---------- */
+
+static void set_refused_method(struct dispatch *d, const char *method) {
+    free(d->refused_method);
+    d->refused_method = (method != NULL) ? xstrdup(method) : NULL;
+}
+
+static int is_refused_method(const struct dispatch *d, const char *method) {
+    return d->refused_method != NULL && method != NULL
+        && strcmp(d->refused_method, method) == 0;
+}
+
+/* Ask for one session re-initialise on behalf of `m`, and queue `m`
+ * (already marked spent) to be sent once the new session is up. The
+ * only caller of FSM_EV_RELOAD_REQUESTED in dispatch; callers check
+ * that `m` has not spent its re-initialise and that the FSM is RUNNING,
+ * the one state that acts on the event. `m` may be NULL when the
+ * message has already been answered. */
+static void reinit_for(struct dispatch *d, const struct mcp_msg *m) {
+    if (m != NULL) {
+        enqueue(d, m->raw, m->raw_len, 1 /* reinit_spent */);
+    }
+    d->self_reinit = 1;
+    d->sink.emit_event(d->sink.ctx, FSM_EV_RELOAD_REQUESTED);
+}
+
 /* ---------- Upstream (agent -> wrapper -> child) ---------- */
 
 /* MCP methods that are safe to replay against a freshly re-handshaken
@@ -408,23 +515,49 @@ static int is_handshake_message(const struct mcp_msg *m) {
  * one. (The drain used to ignore the send result: a queued request
  * whose replay was refused was never answered at all.)
  *
- * `stale_sends` is how many times this message has already been sent
- * and refused as stale: 0 for a fresh message, the queue entry's count
- * for a drained one. */
+ * `reinit_spent` is 1 when a re-initialise has already been run for
+ * this message: 0 for a fresh message, the queue entry's mark for a
+ * drained one. */
 static void route_upstream(struct dispatch *d, const struct mcp_msg *m,
-                           int stale_sends) {
-    if (d->fsm->state != FSM_RUNNING && !is_handshake_message(m)) {
+                           int reinit_spent) {
+    int handshake = is_handshake_message(m);
+    if (d->fsm->state != FSM_RUNNING && !handshake) {
         /* Queue for the next drain. Responses from the agent (to a
          * request the child issued, e.g. sampling) are queued too and
          * flow in order after the drain. */
         log_debug("dispatch: queuing upstream message (state %s, method=%s)",
                   fsm_state_name(d->fsm->state),
                   m->method != NULL ? m->method : "(none)");
-        enqueue(d, m->raw, m->raw_len, stale_sends);
+        enqueue(d, m->raw, m->raw_len, reinit_spent);
         return;
     }
 
     int is_request = (m->kind == MCP_KIND_REQUEST);
+
+    if (d->session_lost && !handshake) {
+        /* No session, so nothing to send on (rule 3). */
+        if (!reinit_spent) {
+            log_info("upstream: cycling — session stale; re-initialising "
+                     "before sending %s",
+                     m->method != NULL ? m->method : "(message)");
+            reinit_for(d, m);
+            return;
+        }
+        /* Its re-initialise is spent and there is still no session
+         * (an earlier message in the same drain lost it again). */
+        if (is_request) {
+            answer_with_error(d, &m->id, -32002,
+                              "mcpbridge: upstream session could not be "
+                              "re-established; please retry",
+                              NULL);
+        } else {
+            log_warn("dispatch: dropped %s notification (no upstream "
+                     "session after re-init)",
+                     m->method != NULL ? m->method : "(unknown)");
+        }
+        return;
+    }
+
     if (is_request) {
         inflight_push(d, &m->id);
     }
@@ -432,6 +565,15 @@ static void route_upstream(struct dispatch *d, const struct mcp_msg *m,
                                    m->raw, m->raw_len);
     switch (rc) {
     case DISPATCH_SEND_OK:
+        if (is_refused_method(d, m->method)) {
+            /* A method the backend refused as stale has now been
+             * accepted: the session really was replaced, and with it
+             * perhaps the backend (rule 4). */
+            log_info("upstream: %s accepted after a stale refusal; "
+                     "announcing list_changed", m->method);
+            set_refused_method(d, NULL);
+            announce_lists_changed(d);
+        }
         return;
 
     case DISPATCH_SEND_TIMEOUT:
@@ -469,43 +611,57 @@ static void route_upstream(struct dispatch *d, const struct mcp_msg *m,
         return;
 
     case DISPATCH_SEND_STALE: {
-        /* Session was invalidated mid-flight (e.g. the upstream MCP
-         * server restarted and rejected our session id). The request
-         * never reached a state where the upstream could answer it.
-         * Trigger a reload: the reload pathway re-handshakes the
-         * upstream (capturing a fresh session id).
-         *
-         * Idempotent reads (tools/list, resources/read, etc.) are
-         * queued for transparent replay after the new handshake.
-         * Side-effecting requests (tools/call, sampling/createMessage,
-         * anything mcpbridge can't prove read-only) get a structured
-         * recoverable error rather than being silently re-issued:
-         * mcpbridge cannot guarantee across arbitrary backends that
-         * the 4xx means "not processed", and silently retrying writes
-         * violates at-most-once delivery for tool calls. */
-        int replay = !is_request || is_replay_safe_method(m->method);
-        if (replay && stale_sends >= MAX_STALE_REPLAYS) {
-            /* Already replayed after a re-initialise, and refused as
-             * stale again. Another reload would only repeat this, so
-             * the message ends here: one answer, no reload. The next
-             * fresh message from the agent may try a reload of its
-             * own. */
+        /* The backend refused the session id (e.g. it restarted and
+         * no longer knows it). The transport has dropped the id. */
+        d->session_lost = 1;
+
+        /* This message may start a re-initialise only if it has not
+         * had one, and only from RUNNING: the FSM ignores the request
+         * in any other state (a handshake message sent while STARTING
+         * gets here), and the next message would then wait on a reload
+         * that never happens. */
+        int may_reinit = !reinit_spent && d->fsm->state == FSM_RUNNING;
+
+        if (!may_reinit) {
+            /* Refused on a session initialised for this very message:
+             * the backend refuses the request, not a stale session.
+             * One answer, no reload, and no list_changed owed for this
+             * method (rule 4). The next message from the agent
+             * re-initialises (rule 3). */
+            if (reinit_spent && is_refused_method(d, m->method)) {
+                set_refused_method(d, NULL);
+            }
             if (is_request) {
-                log_warn("upstream: session stale again after re-init; "
-                         "answering %s with an error, not reloading again",
+                log_warn("upstream: %s refused as stale on a fresh "
+                         "session; answering with an error, not "
+                         "reloading again",
                          m->method != NULL ? m->method : "(request)");
                 answer_with_error(d, &m->id, -32002,
-                                  "mcpbridge: upstream rejected the session "
-                                  "again after re-initialising; please retry",
+                                  "mcpbridge: upstream rejected the request "
+                                  "on a freshly initialised session; "
+                                  "please retry",
                                   NULL);
             } else {
-                log_warn("dispatch: dropped %s notification (session stale "
-                         "again after re-init)",
+                log_warn("dispatch: dropped %s notification (refused as "
+                         "stale on a fresh session)",
                          m->method != NULL ? m->method : "(unknown)");
             }
             return;
         }
-        if (replay) {
+
+        set_refused_method(d, m->method);
+
+        /* Idempotent reads (tools/list, resources/read, etc.) are
+         * replayed once after the new handshake. Side-effecting
+         * requests (tools/call, sampling/createMessage, anything
+         * mcpbridge can't prove read-only) get a structured
+         * recoverable error rather than being silently re-issued:
+         * mcpbridge cannot guarantee across arbitrary backends that
+         * the 4xx means "not processed", and silently retrying writes
+         * violates at-most-once delivery for tool calls. Either way
+         * the session is re-initialised now, so the agent's next
+         * request does not wait for it. */
+        if (!is_request || is_replay_safe_method(m->method)) {
             log_info("upstream: cycling — session stale; queuing %s "
                      "for replay after re-init",
                      m->method != NULL ? m->method : "(notification)");
@@ -514,7 +670,7 @@ static void route_upstream(struct dispatch *d, const struct mcp_msg *m,
                  * lists it again when it is re-sent. */
                 inflight_remove(d, &m->id);
             }
-            enqueue(d, m->raw, m->raw_len, stale_sends + 1);
+            reinit_for(d, m);
         } else {
             log_info("upstream: cycling — session stale; surfacing "
                      "recoverable error for %s (not safe to replay)",
@@ -523,8 +679,8 @@ static void route_upstream(struct dispatch *d, const struct mcp_msg *m,
                               "mcpbridge: upstream session reset during call; "
                               "please retry",
                               NULL);
+            reinit_for(d, NULL);
         }
-        d->sink.emit_event(d->sink.ctx, FSM_EV_RELOAD_REQUESTED);
         return;
     }
 
@@ -560,22 +716,6 @@ void dispatch_on_upstream(struct dispatch *d, const struct mcp_msg *m) {
 
 /* ---------- Child (child -> wrapper -> agent) ---------- */
 
-/* Send a list_changed notification of the given kind to upstream.
- * Used after a successful replay to prompt the agent to refetch
- * tools / prompts / resources from the new child. Silently no-ops
- * on allocation failure or an unknown kind — the agent will still
- * see correct output on its next explicit fetch; the notification
- * is a best-effort prompt, not a correctness requirement. */
-static void emit_list_changed_upstream(struct dispatch *d, const char *kind) {
-    size_t len = 0;
-    char *buf = mcp_build_list_changed(kind, &len);
-    if (buf == NULL) {
-        return;
-    }
-    d->sink.send_upstream(d->sink.ctx, buf, len);
-    free(buf);
-}
-
 void dispatch_on_child(struct dispatch *d, const struct mcp_msg *m) {
     if (d == NULL || m == NULL || m->raw == NULL) {
         return;
@@ -588,21 +728,15 @@ void dispatch_on_child(struct dispatch *d, const struct mcp_msg *m) {
      * child, so we DO NOT forward the new one — we just emit
      * INITIALIZE_OK (or _FAILED) to advance the FSM.
      *
-     * On a successful replay, the new child may expose a different
-     * tools / prompts / resources surface than the one the agent
-     * saw originally. MCP has standard notifications for each of
-     * those — emit all three unconditionally. The agent reacts by
-     * re-fetching each list, which is cheap and avoids the wrapper
-     * having to maintain its own cached view for diffing. Changes
-     * to capabilities or protocolVersion have no MCP notification
-     * to carry them and are documented as unsupported across a
-     * reload — see STABILITY.md. */
+     * A reload asked for from outside (the daemon: the backend was
+     * replaced) announces list_changed here. A session re-initialise
+     * that dispatch started does not: see "Session recovery", rule 4. */
     if (d->replay_pending && m->kind == MCP_KIND_RESPONSE) {
         d->replay_pending = 0;
-        if (!m->is_error) {
-            emit_list_changed_upstream(d, "tools");
-            emit_list_changed_upstream(d, "prompts");
-            emit_list_changed_upstream(d, "resources");
+        int announce = !m->is_error && !d->self_reinit;
+        d->self_reinit = 0;
+        if (announce) {
+            announce_lists_changed(d);
         }
         enum fsm_event ev = m->is_error
             ? FSM_EV_INITIALIZE_FAILED
@@ -677,10 +811,10 @@ void dispatch_settle_in_flight(struct dispatch *d, const char *reason) {
 
 static void drain_queue(struct dispatch *d) {
     /* Detach the queue first. Routing a message can queue it again
-     * (its send found the session stale and asked for another reload);
-     * those must wait for the next RUNNING, not be re-sent by this
-     * loop. Once that happens the state is no longer RUNNING and
-     * route_upstream queues the rest behind it, in order. */
+     * (it asked for a session re-initialise); it must wait for the
+     * next RUNNING, not be re-sent by this loop. Once that happens the
+     * state is no longer RUNNING and route_upstream queues the rest
+     * behind it, in order. */
     struct queued_msg *q = d->queue_head;
     d->queue_head = NULL;
     d->queue_tail = NULL;
@@ -688,7 +822,7 @@ static void drain_queue(struct dispatch *d) {
         struct queued_msg *next = q->next;
         struct mcp_msg m = {0};
         if (mcp_msg_parse(q->bytes, q->len, &m) == MCP_PARSE_OK) {
-            route_upstream(d, &m, q->stale_sends);
+            route_upstream(d, &m, q->reinit_spent);
         } else {
             /* Cannot happen: only parsed messages are queued. */
             log_warn("dispatch: dropping an unparseable queued message");
@@ -760,7 +894,7 @@ int dispatch_replay_initialize(struct dispatch *d) {
     int rc = send_raw_with_newline(&d->sink, 1 /* to_child */,
                                    d->cached_init_req,
                                    d->cached_init_req_len);
-    if (rc == DISPATCH_SEND_TIMEOUT || rc == DISPATCH_SEND_UPSTREAM_ERROR) {
+    if (rc != DISPATCH_SEND_OK && rc != DISPATCH_SEND_FATAL) {
         /* The re-initialize handshake itself failed: either the
          * upstream stayed unreachable past the per-call timeout
          * (🎯T7.1) or the backend returned a per-request failure such
@@ -768,8 +902,11 @@ int dispatch_replay_initialize(struct dispatch *d) {
          * survives, so abort the recovery cleanly: synthesise a
          * structured error for every queued upstream request (the
          * calls waiting on this recovery) and let the caller drive the
-         * FSM back to RUNNING. The wrapper stays alive; the next agent
-         * request triggers a fresh recovery cycle. */
+         * FSM back to RUNNING. The wrapper stays alive, with no
+         * session: the next agent message re-initialises before it is
+         * sent ("Session recovery", rule 3). */
+        d->session_lost = 1;
+        d->self_reinit  = 0;
         int code = (rc == DISPATCH_SEND_TIMEOUT) ? -32001 : -32003;
         char *upstream_msg = (rc == DISPATCH_SEND_TIMEOUT)
             ? xstrdup("mcpbridge: upstream unreachable past timeout during reinit")
@@ -787,14 +924,23 @@ int dispatch_replay_initialize(struct dispatch *d) {
         return -1;
     }
     d->replay_pending = 1;
+    /* The backend took the initialize: there is a session again. */
+    d->session_lost = 0;
 
     /* Follow up with the initialized notification if we captured
      * one. Notifications don't count as in-flight and don't have a
      * response. */
     if (d->cached_initialized_notif != NULL) {
-        send_raw_with_newline(&d->sink, 1,
-                              d->cached_initialized_notif,
-                              d->cached_initialized_notif_len);
+        int nrc = send_raw_with_newline(&d->sink, 1,
+                                        d->cached_initialized_notif,
+                                        d->cached_initialized_notif_len);
+        if (nrc == DISPATCH_SEND_STALE) {
+            /* Refused on the session just made: the transport has
+             * dropped it again. */
+            log_warn("dispatch: the initialized notification was refused "
+                     "as stale; the new session is already gone");
+            d->session_lost = 1;
+        }
     }
     return 1;
 }

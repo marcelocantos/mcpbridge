@@ -118,7 +118,14 @@ sleep 1.0
 
 printf '%s\n' "$LIST2" >&3
 
-sleep 0.5
+# Wait for its answer, up to 5 s, before closing stdin: the wrapper
+# stops at end of input, and on a loaded machine a fixed 0.5 s was
+# sometimes shorter than the round trip.
+i=0
+while [ $i -lt 100 ] && ! grep -q '"id":4' "$WRAPPER_OUT" 2>/dev/null; do
+    i=$((i+1))
+    sleep 0.05
+done
 
 exec 3>&-
 

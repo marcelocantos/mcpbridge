@@ -181,8 +181,8 @@ Stable contract from v0.6.0 onward; additive changes only.
 | Guarantee | Trigger | Behaviour |
 |---|---|---|
 | Daemon-driven reload | `mcpbridge-daemon` broadcasts `reload` (fsnotify on `child_binary`, e.g. after an out-of-band `brew upgrade`, or SIGHUP) | wrapper drains in-flight, re-handshakes upstream, replays cached `initialize` + `notifications/initialized`, emits `tools/list_changed` + `prompts/list_changed` + `resources/list_changed` upstream, sends `reload_ack`. Agent sees zero disconnect. **stable**. |
-| Autonomous self-reload | Upstream returns 4xx (typically `400 Bad Request: Invalid session ID`) for a request bearing the cached MCP-Session-Id | wrapper detects the stale session, runs the daemon-less equivalent of the reload pathway (re-handshake + replay + list_changed broadcast). Idempotent reads on the replay-safe whitelist (`tools/list`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`, `resources/templates/list`, `resources/subscribe`, `resources/unsubscribe`, `roots/list`, `ping`, `logging/setLevel`, `completion/complete`, plus `initialize`/`notifications/initialized`) are queued and drained under the new session — agent sees zero error. Side-effecting requests (notably `tools/call` and `sampling/createMessage`) get a structured error per the next row rather than a silent retry. Added in v0.6.0; replay-safety split refined in v0.7.0. **stable**. |
-| Side-effecting call across stale session | Upstream returns 4xx for an in-flight `tools/call` (or any non-whitelisted method) | wrapper synthesises a JSON-RPC error response to the agent (preserving the original `id`) carrying code **`-32002`** with message `"mcpbridge: upstream session reset during call; please retry"`. The reload cycle still runs so subsequent calls land cleanly under the new session. Agents that receive `-32002` may safely retry the call. Added in v0.7.0. **stable**. |
+| Autonomous self-reload | Upstream returns 4xx (typically `400 Bad Request: Invalid session ID`) for a request bearing the cached MCP-Session-Id | wrapper detects the stale session, runs the daemon-less equivalent of the reload pathway (re-handshake + replay + list_changed broadcast once the new session accepts a method the old one refused; see "Bounds on autonomous self-reload" below). Idempotent reads on the replay-safe whitelist (`tools/list`, `prompts/list`, `prompts/get`, `resources/list`, `resources/read`, `resources/templates/list`, `resources/subscribe`, `resources/unsubscribe`, `roots/list`, `ping`, `logging/setLevel`, `completion/complete`, plus `initialize`/`notifications/initialized`) are queued and drained under the new session — agent sees zero error. Side-effecting requests (notably `tools/call` and `sampling/createMessage`) get a structured error per the next row rather than a silent retry. Added in v0.6.0; replay-safety split refined in v0.7.0. **stable**. |
+| Side-effecting call across stale session | Upstream returns 4xx for an in-flight `tools/call` (or any non-whitelisted method) | wrapper synthesises a JSON-RPC error response to the agent (preserving the original `id`) carrying code **`-32002`** with message `"mcpbridge: upstream session reset during call; please retry"`. The reload cycle still runs so subsequent calls land cleanly under the new session; the list_changed broadcast follows when the agent's retry of that method is accepted. Agents that receive `-32002` may safely retry the call. Added in v0.7.0. **stable**. |
 | Idle outage tolerance | Upstream becomes unreachable while no tool call is in flight | wrapper does no upstream I/O — there is no background pinger and no idle timeout. Outages of arbitrary length pass unobserved. The next tool call after the upstream returns succeeds via autonomous self-reload. Added in v0.6.0. **stable**. |
 | In-flight outage tolerance | Upstream becomes unreachable *while* a tool call is waiting | wrapper retries connect with bounded backoff (100ms → 500ms → 1s → 2s → 5s, capped) up to `tool_call_timeout_ms` (default 5 min). On success: T7's reinit fires and the call lands under the new session. On deadline expiry: see "Tool-call timeout error". Added in v0.6.0. **stable**. |
 | Tool-call timeout error | `tool_call_timeout_ms` elapses with the upstream still unreachable | wrapper synthesises a JSON-RPC error response to the agent (preserving the original `id`) and keeps the stdio session alive. Subsequent tool calls trigger fresh retries. Added in v0.6.0. **stable**. |
@@ -194,12 +194,29 @@ JSON-RPC error codes emitted by the wrapper:
   replay). Added in v0.6.0. **stable**.
 - **`-32002`** — upstream session reset during a side-effecting
   call, with message `"mcpbridge: upstream session reset during
-  call; please retry"`. Added in v0.7.0. **stable**.
+  call; please retry"`. Added in v0.7.0. **stable**. Also sent, with
+  message `"mcpbridge: upstream rejected the request on a freshly
+  initialised session; please retry"`, for a request the upstream
+  refuses as stale on a session that was initialised for it.
 - **`-32003`** — the backend was cycled while the request was still
   outstanding against it, with message `"mcpbridge: backend cycled
   during call; please retry"`. Emitted for every request the old
   backend still owed an answer for at the moment it went away, each
   addressed to its own `id`. Added in v0.9.0. **stable**.
+
+Bounds on autonomous self-reload (they hold whatever the upstream
+answers and whatever the agent sends):
+- Each message from the agent causes at most one re-initialise, and
+  is sent to the upstream at most twice (twice only for a replay-safe
+  read refused as stale the first time).
+- After a refusal that leaves no session, nothing is sent without
+  one: the next message from the agent re-initialises first.
+- The list_changed broadcast is sent only when the new session
+  accepts a method the old one refused as stale. A refusal that
+  survives a re-initialise sends none. So an upstream that answers a
+  given request the same way on every session never causes a
+  broadcast, and an agent that answers each broadcast with list
+  requests cannot be driven round a loop.
 
 Operator-visible cycle-window log markers (paired, autonomous
 cycles only):
