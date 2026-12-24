@@ -371,7 +371,13 @@ static void test_monitor_closes_high_fd(void) {
         struct rlimit high = saved;
         high.rlim_cur = RLIM_INFINITY;
         if (setrlimit(RLIMIT_NOFILE, &high) != 0) {
+            /* A hard limit below the skipped range (Linux CI runners)
+             * caps what the test can reach: raise to that instead. */
             high.rlim_cur = k_skipped_nofile;
+            if (saved.rlim_max != RLIM_INFINITY &&
+                saved.rlim_max < high.rlim_cur) {
+                high.rlim_cur = saved.rlim_max;
+            }
             CHECK(setrlimit(RLIMIT_NOFILE, &high) == 0,
                   "raise RLIMIT_NOFILE into the range the old cap skipped");
         }
