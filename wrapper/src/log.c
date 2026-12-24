@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,11 +29,7 @@ int log_enabled(enum log_level lvl) {
     return lvl <= current_level;
 }
 
-void log_msg(enum log_level lvl, const char *fmt, ...) {
-    if (lvl > current_level) {
-        return;
-    }
-
+static void log_write(enum log_level lvl, const char *fmt, va_list ap) {
     /* Timestamp. Best-effort: if clock_gettime fails we just print 0.000. */
     struct timespec ts = {0, 0};
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -49,10 +46,7 @@ void log_msg(enum log_level lvl, const char *fmt, ...) {
         return;
     }
 
-    va_list ap;
-    va_start(ap, fmt);
     int body = vsnprintf(line + prefix, sizeof(line) - prefix, fmt, ap);
-    va_end(ap);
 
     if (body < 0) {
         return;
@@ -72,4 +66,19 @@ void log_msg(enum log_level lvl, const char *fmt, ...) {
      * diagnosing a hang impossible because the tail of the log
      * never reaches disk before the process is killed. */
     fflush(stderr);
+}
+
+/* Every logging call is errno-transparent: callers set errno for their
+ * own caller to read and then log, and a failed write to a closed or
+ * broken stderr must not replace it. */
+void log_msg(enum log_level lvl, const char *fmt, ...) {
+    if (lvl > current_level) {
+        return;
+    }
+    int saved_errno = errno;
+    va_list ap;
+    va_start(ap, fmt);
+    log_write(lvl, fmt, ap);
+    va_end(ap);
+    errno = saved_errno;
 }

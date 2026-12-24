@@ -197,7 +197,10 @@ JSON-RPC error codes emitted by the wrapper:
   call; please retry"`. Added in v0.7.0. **stable**. Also sent, with
   message `"mcpbridge: upstream rejected the request on a freshly
   initialised session; please retry"`, for a request the upstream
-  refuses as stale on a session that was initialised for it.
+  refuses as stale on a session that was initialised for it, and with
+  message `"mcpbridge: upstream session could not be re-established;
+  please retry"`, for a request that finds the session lost again
+  after its own re-initialise was spent.
 - **`-32003`** — the backend was cycled while the request was still
   outstanding against it, with message `"mcpbridge: backend cycled
   during call; please retry"`. Emitted for every request the old
@@ -214,7 +217,7 @@ answers and whatever the agent sends):
 - The list_changed broadcast is sent only when the new session
   accepts a method the old one refused as stale. A refusal that
   survives a re-initialise sends none. So an upstream that answers a
-  given request the same way on every session never causes a
+  given method the same way on every session never causes a
   broadcast, and an agent that answers each broadcast with list
   requests cannot be driven round a loop.
 

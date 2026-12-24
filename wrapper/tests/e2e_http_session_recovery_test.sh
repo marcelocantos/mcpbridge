@@ -25,6 +25,8 @@
 #   session. One re-initialise, one announcement, and the agent's three
 #   list requests are answered and end it.
 #
+#   F, G — D with the wrapper's stderr closed, and a pipe with no reader.
+#
 #   D, E (connection reset) — the backend resets the connection while
 #   tools/call's response is being read, before and after one event.
 #   The wrapper used to exit with the request unanswered.
@@ -134,9 +136,33 @@ start() {
   "source": {"type": "brew", "formula": "x/y/fake-http-mcp"}
 }
 CFG
-    MCPBRIDGE_SOCKET="$DIR/$name.sock" "$WRAPPER" -v connect "$DIR/$name.json" \
-        <"$FIFO" >"$OUT" 2>"$ERR" &
-    WRAPPER_PID=$!
+    # STDERR_MODE: where the wrapper's stderr goes. "closed" is
+    # `2>&-`; "pipe" is a pipe whose only reader is gone, so every
+    # write fails with EPIPE. Either must leave a failed request
+    # answered: a log line never changes the errno the failure carried.
+    case "${STDERR_MODE:-file}" in
+    closed)
+        MCPBRIDGE_SOCKET="$DIR/$name.sock" "$WRAPPER" -v connect "$DIR/$name.json" \
+            <"$FIFO" >"$OUT" 2>&- &
+        WRAPPER_PID=$!
+        ERR=/dev/null
+        ;;
+    pipe)
+        # The subshell holds the read end only while the wrapper's
+        # stderr is opened, then the wrapper runs without it.
+        mkfifo "$DIR/$name.efifo"
+        ( exec 4<>"$DIR/$name.efifo"
+          MCPBRIDGE_SOCKET="$DIR/$name.sock" exec "$WRAPPER" -v connect \
+              "$DIR/$name.json" <"$FIFO" >"$OUT" 2>"$DIR/$name.efifo" 4>&- ) &
+        WRAPPER_PID=$!
+        ERR=/dev/null
+        ;;
+    *)
+        MCPBRIDGE_SOCKET="$DIR/$name.sock" "$WRAPPER" -v connect "$DIR/$name.json" \
+            <"$FIFO" >"$OUT" 2>"$ERR" &
+        WRAPPER_PID=$!
+        ;;
+    esac
     PIDS="$PIDS $WRAPPER_PID"
     exec 3<>"$FIFO"
     printf '%s\n' "$INIT"   >&3
@@ -267,14 +293,32 @@ reactive C 3
 echo "subtest C: ok ($(http_requests) HTTP requests)" >&2
 
 # ========== D, E: the connection is reset mid-response ==========
-for sub in D E; do
-    if [ "$sub" = D ]; then
+# F, G: the same reset as D, with the wrapper's stderr closed (F) or a
+# pipe nobody reads (G). The failed log write used to replace the
+# errno of the reset, and the wrapper exited with the request unanswered.
+for sub in D E F G; do
+    STDERR_MODE=file
+    case $sub in
+    D)
         echo "--- subtest D: reset after the headers ---" >&2
         start D --reset-method tools/call
-    else
+        ;;
+    E)
         echo "--- subtest E: reset after one event ---" >&2
         start E --reset-method tools/call --reset-after-event
-    fi
+        ;;
+    F)
+        echo "--- subtest F: reset, stderr closed ---" >&2
+        STDERR_MODE=closed
+        start F --reset-method tools/call
+        ;;
+    G)
+        echo "--- subtest G: reset, stderr a pipe with no reader ---" >&2
+        STDERR_MODE=pipe
+        start G --reset-method tools/call
+        ;;
+    esac
+    STDERR_MODE=file
     ask $sub 2 tools/call
     ask $sub 3 tools/list
     ask $sub 4 tools/call

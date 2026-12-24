@@ -1544,6 +1544,25 @@ static void test_recovery_burst_is_bounded(void) {
     live_free(l);
 }
 
+/* An external reload whose handshake fails (the backend is down) leaves
+ * the wrapper with no session. The next request must re-initialise
+ * before it is sent: with dispatch.c's `session_lost = 1` on a failed
+ * handshake removed, it goes out with no session id (a plain 400). */
+static void test_failed_handshake_on_reload_marks_session_lost(void) {
+    struct live *l = live_new(0);
+    l->fail_initialize = 1;
+    live_emit_event(l, FSM_EV_RELOAD_REQUESTED);
+    CHECK(live_settle(l, 1000), "failed reload handshake: settles");
+    int id = live_request(l, "tools/call");
+    CHECK(live_settle(l, 1000), "failed reload handshake: settles after request");
+    CHECK(l->sessionless_sends == 0,
+          "a request after a failed reload handshake is never sent sessionless");
+    CHECK(l->answers[id] == 1 && l->errors[id] == 0,
+          "a request after a failed reload handshake gets a result");
+    live_check_invariants(l, "failed reload handshake");
+    live_free(l);
+}
+
 /* A reload asked for from outside announces, as it always has, even
  * when it lands on a session re-initialise already under way. */
 static void test_external_reload_still_announces(void) {
@@ -1680,6 +1699,7 @@ int main(void) {
     test_recovery_side_effecting_call();
     test_recovery_after_failed_reinit();
     test_recovery_burst_is_bounded();
+    test_failed_handshake_on_reload_marks_session_lost();
     test_external_reload_still_announces();
     test_recovery_invariants_hold_under_random_refusals();
     test_unmatched_response_does_not_change_in_flight();

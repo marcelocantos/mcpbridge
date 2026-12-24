@@ -1364,8 +1364,10 @@ static int http_post_once(struct http_self *h,
     }
     wipe_free(header, header_cap);
     if (body_len > 0 && write_all_fd(fd, body_bytes, body_len, deadline_ms) != 0) {
-        log_error("http: write request body: %s", strerror(errno));
+        int saved = errno;
+        log_error("http: write request body: %s", strerror(saved));
         close(fd);
+        errno = saved;
         return -1;
     }
 
@@ -1538,6 +1540,8 @@ static int http_post_once(struct http_self *h,
         sse_to_queue(&body, body.sse.data, body.sse.data_len);
         body.sse.data_len = 0;
     }
+    /* The errno of a failed request survives the cleanup below. */
+    int rc_errno = errno;
     if (body.is_sse) {
         sse_parser_free(&body.sse);
     }
@@ -1561,6 +1565,9 @@ static int http_post_once(struct http_self *h,
             errno = EPROTO;
             return -1;
         }
+    }
+    if (rc != 0) {
+        errno = rc_errno;
     }
     return rc;
 }
@@ -1676,11 +1683,12 @@ static int http_send(void *vself, const void *bytes, size_t n) {
     int rc = http_post_once(h, body, body_len);
     if (rc != 0) {
         int raw = errno;
-        errno = http_send_errno(raw);
-        if (errno != raw) {
+        int mapped = http_send_errno(raw);
+        if (mapped != raw) {
             log_warn("http: request failed (%s); reporting it as a failed "
-                     "request (%s)", strerror(raw), strerror(errno));
+                     "request (%s)", strerror(raw), strerror(mapped));
         }
+        errno = mapped;
     }
     return rc;
 }
