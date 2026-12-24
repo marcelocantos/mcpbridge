@@ -39,6 +39,11 @@
 #include <time.h>
 #include <unistd.h>
 
+/* glibc marks read/write warn_unused_result, which a (void) cast does not
+ * silence under -Werror; assigning the result does. These calls are test
+ * peers whose failure shows up as the test failing. */
+#define IGNORE_RESULT(call) do { ssize_t ignored_ = (call); (void)ignored_; } while (0)
+
 static int fail_count = 0;
 
 #define CHECK(cond, msg)                                                   \
@@ -1133,13 +1138,13 @@ static int start_202_empty(void) {
             _exit(15);
         }
         char buf[4096];
-        (void)read(c, buf, sizeof(buf));
+        IGNORE_RESULT(read(c, buf, sizeof(buf)));
         const char resp[] =
             "HTTP/1.1 202 Accepted\r\n"
             "Content-Length: 0\r\n"
             "Connection: close\r\n"
             "\r\n";
-        (void)write(c, resp, sizeof(resp) - 1);
+        IGNORE_RESULT(write(c, resp, sizeof(resp) - 1));
         close(c);
         close(srv);
         _exit(0);
@@ -1256,7 +1261,7 @@ static int start_fixed_response(const char *resp) {
                 want = (size_t)(end + 4 - buf) + (size_t)(body > 0 ? body : 0);
             }
         }
-        (void)write(c, resp, strlen(resp));
+        IGNORE_RESULT(write(c, resp, strlen(resp)));
         if (fixed_response_reset) {
             /* Zero linger: close sends RST, not FIN. */
             struct linger lg = { .l_onoff = 1, .l_linger = 0 };
@@ -1665,14 +1670,14 @@ static int start_session_peer(const char *sid, int *match_fd, pid_t *child) {
                         "\r\n"
                         "%s",
                         strlen(json), json);
-                    (void)write(c, resp, (size_t)n);
+                    IGNORE_RESULT(write(c, resp, (size_t)n));
                 } else {
                     const char err[] =
                         "HTTP/1.1 400 Bad Request\r\n"
                         "Content-Length: 0\r\n"
                         "Connection: close\r\n"
                         "\r\n";
-                    (void)write(c, err, sizeof(err) - 1);
+                    IGNORE_RESULT(write(c, err, sizeof(err) - 1));
                 }
             }
             close(c);
@@ -1873,7 +1878,7 @@ static int start_header_peer(const char *const *expect, int nreq,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                 strlen(json), json);
-            (void)write(c, resp, (size_t)n);
+            IGNORE_RESULT(write(c, resp, (size_t)n));
             close(c);
         }
         _exit(0);
@@ -1897,7 +1902,7 @@ static void write_cred(const char *path, const char *text, size_t n) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return;
     (void)fchmod(fd, 0600);
-    (void)write(fd, text, n);
+    IGNORE_RESULT(write(fd, text, n));
     close(fd);
 }
 
@@ -2153,7 +2158,7 @@ static void test_auth_refusal_is_not_stale(void) {
             socklen_t alen = sizeof(addr);
             getsockname(srv, (struct sockaddr *)&addr, &alen);
             uint32_t port_be = (uint32_t)addr.sin_port;
-            (void)write(pipefd[1], &port_be, sizeof(port_be));
+            IGNORE_RESULT(write(pipefd[1], &port_be, sizeof(port_be)));
             /* First request: initialize, succeeds with a session id.
              * Second: the refusal. */
             for (int req = 0; req < 2; req++) {
@@ -2176,7 +2181,7 @@ static void test_auth_refusal_is_not_stale(void) {
                         "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         status[variant], reason[variant]);
                 }
-                (void)write(c, resp, (size_t)rn);
+                IGNORE_RESULT(write(c, resp, (size_t)rn));
                 close(c);
             }
             _exit(0);
@@ -2256,7 +2261,7 @@ static int start_echo_peer(enum echo_shape shape, pid_t *child) {
         socklen_t alen = sizeof(addr);
         getsockname(srv, (struct sockaddr *)&addr, &alen);
         uint32_t port_be = (uint32_t)addr.sin_port;
-        (void)write(pipefd[1], &port_be, sizeof(port_be));
+        IGNORE_RESULT(write(pipefd[1], &port_be, sizeof(port_be)));
         int c = accept(srv, NULL, NULL);
         if (c < 0) _exit(15);
         char buf[8192];
@@ -2304,7 +2309,7 @@ static int start_echo_peer(enum echo_shape shape, pid_t *child) {
         case ECHO_SHAPES:
             break;
         }
-        (void)write(c, resp, (size_t)rn);
+        IGNORE_RESULT(write(c, resp, (size_t)rn));
         close(c);
         _exit(0);
     }
@@ -2424,13 +2429,13 @@ static void test_ipv6_loopback_round_trip(void) {
         addr.sin6_addr = in6addr_loopback;
         if (srv < 0 || bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0
             || listen(srv, 1) != 0) {
-            (void)write(pipefd[1], &port_be, sizeof(port_be)); /* 0: no IPv6 */
+            IGNORE_RESULT(write(pipefd[1], &port_be, sizeof(port_be))); /* 0: no IPv6 */
             _exit(0);
         }
         socklen_t alen = sizeof(addr);
         getsockname(srv, (struct sockaddr *)&addr, &alen);
         port_be = (uint32_t)addr.sin6_port;
-        (void)write(pipefd[1], &port_be, sizeof(port_be));
+        IGNORE_RESULT(write(pipefd[1], &port_be, sizeof(port_be)));
         int c = accept(srv, NULL, NULL);
         if (c < 0) _exit(15);
         char buf[8192];
@@ -2447,7 +2452,7 @@ static void test_ipv6_loopback_round_trip(void) {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
             strlen(json), json);
-        (void)write(c, resp, (size_t)rn);
+        IGNORE_RESULT(write(c, resp, (size_t)rn));
         close(c);
         _exit(0);
     }
